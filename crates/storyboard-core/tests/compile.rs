@@ -1,0 +1,227 @@
+use storyboard_core::{
+    Clip, ClipSource, Cut, CutSource, ExtraFields, Project, ShotSource, compile_active,
+    compile_cut, compile_story, sample, validate,
+};
+
+const SMALL: &str = include_str!("fixtures/small.json");
+
+fn fixture() -> Project {
+    serde_json::from_str(SMALL).expect("the small fixture is a project")
+}
+
+fn shot_clip(id: impl Into<String>, shot: &str) -> Clip {
+    Clip {
+        id: id.into(),
+        source: ClipSource::Shot(ShotSource {
+            shot: shot.into(),
+            take: None,
+            extra: ExtraFields::default(),
+            source_extra: ExtraFields::default(),
+        }),
+        in_frame: 0,
+        out_frame: None,
+        slot: None,
+        extra: ExtraFields::default(),
+    }
+}
+
+fn cut_clip(id: impl Into<String>, cut: &str) -> Clip {
+    Clip {
+        id: id.into(),
+        source: ClipSource::Cut(CutSource {
+            cut: cut.into(),
+            extra: ExtraFields::default(),
+            source_extra: ExtraFields::default(),
+        }),
+        in_frame: 0,
+        out_frame: None,
+        slot: None,
+        extra: ExtraFields::default(),
+    }
+}
+
+fn cut(id: impl Into<String>, clips: Vec<Clip>) -> Cut {
+    Cut {
+        id: id.into(),
+        name: String::new(),
+        clips,
+        extra: ExtraFields::default(),
+    }
+}
+
+#[test]
+fn compile_story_order_uses_selected_takes() {
+    let mut project = fixture();
+    project.scenes[0].shots[0].selected_take = "take-2".into();
+    let compiled = compile_story(&project).unwrap();
+    let choices: Vec<_> = compiled
+        .items
+        .iter()
+        .map(|item| (item.shot.as_str(), item.take.as_str()))
+        .collect();
+    assert_eq!(
+        choices,
+        [
+            ("shot-1", "take-2"),
+            ("shot-2", "take-3"),
+            ("shot-3", "take-4"),
+            ("shot-4", "take-5"),
+        ]
+    );
+    assert_eq!(compiled.frames, 120);
+}
+
+#[test]
+fn compile_cut_trims() {
+    let mut project = fixture();
+    let clip = &mut project.cuts[1].clips[0];
+    clip.in_frame = 5;
+    clip.out_frame = Some(10);
+    let compiled = compile_cut(&project, "cut-alt").unwrap();
+    assert_eq!(compiled.frames, 5);
+    assert_eq!(compiled.items.len(), 1);
+    assert_eq!(compiled.items[0].start, 0);
+    assert_eq!(compiled.items[0].end, 5);
+    assert_eq!(compiled.items[0].offset, 5);
+}
+
+#[test]
+fn compile_slot_pads_and_cuts() {
+    let mut project = fixture();
+    project.cuts[1].clips[0].slot = Some(30);
+    let padded = compile_cut(&project, "cut-alt").unwrap();
+    assert_eq!(padded.frames, 30);
+    assert!(sample(&padded, 23).is_some());
+    assert!(sample(&padded, 24).is_none(), "the remainder is black padding");
+
+    project.cuts[1].clips[0].slot = Some(10);
+    let cut = compile_cut(&project, "cut-alt").unwrap();
+    assert_eq!(cut.frames, 10);
+    assert_eq!(cut.items[0].end, 10);
+    assert!(sample(&cut, 9).is_some());
+    assert!(sample(&cut, 10).is_none());
+}
+
+#[test]
+fn compile_nested_expands_in_place() {
+    let project = fixture();
+    let compiled = compile_cut(&project, "cut-main").unwrap();
+    assert_eq!(compiled.frames, 72);
+    assert_eq!(compiled.items.len(), 2);
+    assert_eq!(compiled.items[0].shot, "shot-1");
+    assert_eq!((compiled.items[0].start, compiled.items[0].end), (0, 48));
+    assert_eq!(compiled.items[1].shot, "shot-3");
+    assert_eq!((compiled.items[1].start, compiled.items[1].end), (48, 72));
+}
+
+#[test]
+fn compile_cycle_is_error() {
+    let mut project = fixture();
+    project.cuts[1].clips[0].source = ClipSource::Cut(CutSource {
+        cut: "cut-main".into(),
+        extra: ExtraFields::default(),
+        source_extra: ExtraFields::default(),
+    });
+    assert!(compile_active(&project).is_err());
+}
+
+#[test]
+fn compile_sample_each_frame() {
+    let project = fixture();
+    let compiled = compile_cut(&project, "cut-alt").unwrap();
+    for frame in 0..24 {
+        let item = sample(&compiled, frame).expect("the shot occupies every source frame");
+        assert_eq!(item.shot, "shot-3");
+        assert_eq!(item.offset, frame);
+    }
+    assert!(sample(&compiled, 24).is_none());
+}
+
+fn nested_cuts(depth: usize) -> Project {
+    let mut project = fixture();
+    project.cuts.clear();
+    for index in (0..depth).rev() {
+        let id = format!("cut-{index}");
+        let clip = if index + 1 == depth {
+            shot_clip(format!("clip-{index}"), "shot-1")
+        } else {
+            cut_clip(format!("clip-{index}"), &format!("cut-{}", index + 1))
+        };
+        project.cuts.push(cut(id, vec![clip]));
+    }
+    project.active_cut = Some("cut-0".into());
+    project
+}
+
+fn wide_cut(repetitions: usize) -> Project {
+    let mut project = fixture();
+    let child = cut(
+        "cut-child",
+        (0..1000)
+            .map(|index| shot_clip(format!("child-{index}"), "shot-1"))
+            .collect(),
+    );
+    let root = cut(
+        "cut-root",
+        (0..repetitions)
+            .map(|index| cut_clip(format!("root-{index}"), "cut-child"))
+            .collect(),
+    );
+    project.cuts = vec![root, child];
+    project.active_cut = Some("cut-root".into());
+    project
+}
+
+#[test]
+fn compile_enforces_depth_item_and_duration_limits() {
+    assert_eq!(compile_active(&nested_cuts(20)).unwrap().items.len(), 1);
+    assert!(compile_active(&nested_cuts(21)).is_err());
+
+    let wide = wide_cut(10);
+    let first = compile_active(&wide).unwrap();
+    let second = compile_active(&wide).unwrap();
+    assert_eq!(first, second, "wide compilation must be deterministic");
+    assert_eq!(first.items.len(), 10_000);
+    assert!(first.items.capacity() <= 10_000, "compiled output is bounded");
+    assert!(compile_active(&wide_cut(11)).is_err());
+    assert!(validate(&wide_cut(11))
+        .iter()
+        .any(|issue| issue.message.contains("10000 compiled items")));
+
+    let mut long = nested_cuts(2);
+    long.scenes[0].shots[0].duration = 3600.0;
+    long.cuts[0].clips = (0..11)
+        .map(|index| cut_clip(format!("long-{index}"), "cut-1"))
+        .collect();
+    assert!(compile_active(&long).is_err());
+    assert!(validate(&long)
+        .iter()
+        .any(|issue| issue.message.contains("10 hours")));
+}
+
+#[test]
+fn compile_extreme_timing_values_are_safe() {
+    let mut project = fixture();
+    let clip = &mut project.cuts[1].clips[0];
+    clip.in_frame = u64::MAX;
+    clip.out_frame = Some(u64::MAX);
+    let compiled = compile_cut(&project, "cut-alt").unwrap();
+    assert_eq!(compiled.frames, 0);
+    assert!(!compiled.warnings.is_empty());
+
+    project.cuts[1].clips[0].slot = Some(u64::MAX);
+    assert!(compile_cut(&project, "cut-alt").is_err());
+
+    let mut huge_duration = fixture();
+    huge_duration.scenes[0].shots[0].duration = f64::MAX;
+    assert!(compile_story(&huge_duration).is_err());
+}
+
+#[test]
+fn compile_empty_story_and_cut_are_zero_frames() {
+    let mut project = fixture();
+    project.scenes.clear();
+    project.cuts = vec![cut("empty", Vec::new())];
+    assert_eq!(compile_story(&project).unwrap().frames, 0);
+    assert_eq!(compile_cut(&project, "empty").unwrap().frames, 0);
+}
