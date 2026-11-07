@@ -1,92 +1,108 @@
 {
-  "schema": "storyboard/v1",
+  "schema": "nb-storyboard/v1",
   "title": "Small",
   "fps": 24,
-  "format": { "width": 1440, "height": 900 },
+  "format": {
+    "width": 1440,
+    "height": 900
+  },
   "scenes": [
     {
-      "id": "a",
-      "title": "A",
-      "takes": [
-        { "id": "t1", "name": "Take 1", "body": { "duration": 2.0, "text": {}, "keyframes": [
-          { "id": "k1", "time": 0.0, "title": "Start", "direction": "Hold", "background": "#111111", "layers": [
-            { "id": "solid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Backdrop", "type": "solid", "fill": "#222222" },
-            { "id": "text", "x": 120.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Caption", "type": "text", "text": "A", "font_size": 24.0, "weight": "regular", "align": "left", "color": "#ffffff" },
-            { "id": "image", "x": 240.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Image", "type": "image", "src": "assets/a.png", "fit": "contain" }
-          ], "strokes": [], "review_status": "unreviewed" },
-          { "id": "k2", "time": 1.0, "title": "End", "direction": "Hold", "background": "#111111", "layers": [
-            { "id": "solid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Backdrop", "type": "solid", "fill": "#222222" },
-            { "id": "text", "x": 120.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Caption", "type": "text", "text": "A", "font_size": 24.0, "weight": "regular", "align": "left", "color": "#ffffff" },
-            { "id": "image", "x": 240.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Image", "type": "image", "src": "assets/a.png", "fit": "contain" }
-          ], "strokes": [], "review_status": "unreviewed" }
-        ] } },
-        { "id": "t2", "name": "Take 2", "body": { "duration": 2.0, "text": {}, "keyframes": [
-          { "id": "k1", "time": 0.0, "title": "Start", "direction": "Hold", "background": "#111111", "layers": [
-            { "id": "solid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Backdrop", "type": "solid", "fill": "#222222" },
-            { "id": "text", "x": 120.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Caption", "type": "text", "text": "A", "font_size": 24.0, "weight": "regular", "align": "left", "color": "#ffffff" },
-            { "id": "image", "x": 240.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Image", "type": "image", "src": "assets/a.png", "fit": "contain" }
-          ], "strokes": [], "review_status": "unreviewed" },
-          { "id": "k2", "time": 1.0, "title": "End", "direction": "Hold", "background": "#111111", "layers": [
-            { "id": "solid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Backdrop", "type": "solid", "fill": "#222222" },
-            { "id": "text", "x": 120.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Caption", "type": "text", "text": "A", "font_size": 24.0, "weight": "regular", "align": "left", "color": "#ffffff" },
-            { "id": "image", "x": 240.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Image", "type": "image", "src": "assets/a.png", "fit": "contain" }
-          ], "strokes": [], "review_status": "unreviewed" }
-        ] } }
+      "id": "scene-1",
+      "title": "Arrival",
+      "shots": [
+        {
+          "id": "shot-1",
+          "title": "Door",
+          "duration": 2.0,
+          "selected_take": "take-1",
+          "takes": [
+            {
+              "id": "take-1",
+              "name": "Wide",
+              "panels": [
+                {
+                  "id": "panel-1",
+                  "time": 0.0,
+                  "title": "Door opens",
+                  "background": "#111111",
+                  "layers": [
+                    {
+                      "id": "layer-1",
+                      "type": "solid",
+                      "x": 0.0,
+                      "y": 0.0,
+                      "width": 1440.0,
+                      "height": 900.0,
+                      "fill": "#222222"
+                    }
+                  ],
+                  "strokes": [
+                    {
+                      "color": "white",
+                      "width": 2.0,
+                      "points": [[1.0, 2.0], [3.0, 4.0]]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "take-2",
+              "name": "Close",
+              "panels": [
+                {
+                  "id": "panel-2",
+                  "time": 0.0,
+                  "layers": []
+                }
+              ]
+            }
+          ]
+        },
+        { "id": "shot-2", "title": "Look", "duration": 1.0, "selected_take": "take-3", "takes": [{ "id": "take-3", "name": "Main", "panels": [{ "id": "panel-3", "time": 0.0, "layers": [] }] }] }
       ]
     },
     {
-      "id": "b", "title": "B", "takes": [
-        { "id": "t1", "name": "Take 1", "body": { "duration": 2.0, "text": {}, "keyframes": [
-          { "id": "k1", "time": 0.0, "title": "Start", "direction": "Hold", "background": "#111111", "layers": [
-            { "id": "solid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Backdrop", "type": "solid", "fill": "#222222" },
-            { "id": "text", "x": 120.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Caption", "type": "text", "text": "B", "font_size": 24.0, "weight": "regular", "align": "left", "color": "#ffffff" },
-            { "id": "image", "x": 240.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Image", "type": "image", "src": "assets/a.png", "fit": "contain" }
-          ], "strokes": [], "review_status": "unreviewed" },
-          { "id": "k2", "time": 1.0, "title": "End", "direction": "Hold", "background": "#111111", "layers": [
-            { "id": "solid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Backdrop", "type": "solid", "fill": "#222222" },
-            { "id": "text", "x": 120.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Caption", "type": "text", "text": "B", "font_size": 24.0, "weight": "regular", "align": "left", "color": "#ffffff" },
-            { "id": "image", "x": 240.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Image", "type": "image", "src": "assets/a.png", "fit": "contain" }
-          ], "strokes": [], "review_status": "unreviewed" }
-        ] } }
-      ]
-    },
-    {
-      "id": "c", "title": "C", "takes": [
-        { "id": "t1", "name": "Take 1", "body": { "duration": 2.0, "text": {}, "keyframes": [
-          { "id": "k1", "time": 0.0, "title": "Start", "direction": "Hold", "background": "#111111", "layers": [
-            { "id": "solid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Backdrop", "type": "solid", "fill": "#222222" },
-            { "id": "text", "x": 120.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Caption", "type": "text", "text": "C", "font_size": 24.0, "weight": "regular", "align": "left", "color": "#ffffff" },
-            { "id": "image", "x": 240.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Image", "type": "image", "src": "assets/a.png", "fit": "contain" }
-          ], "strokes": [], "review_status": "unreviewed" },
-          { "id": "k2", "time": 1.0, "title": "End", "direction": "Hold", "background": "#111111", "layers": [
-            { "id": "solid", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Backdrop", "type": "solid", "fill": "#222222" },
-            { "id": "text", "x": 120.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Caption", "type": "text", "text": "C", "font_size": 24.0, "weight": "regular", "align": "left", "color": "#ffffff" },
-            { "id": "image", "x": 240.0, "y": 0.0, "width": 100.0, "height": 100.0, "hidden": false, "label": "Image", "type": "image", "src": "assets/a.png", "fit": "contain" }
-          ], "strokes": [], "review_status": "unreviewed" }
-        ] } }
+      "id": "scene-2",
+      "title": "Exit",
+      "shots": [
+        { "id": "shot-3", "title": "Turn", "duration": 1.0, "selected_take": "take-4", "takes": [{ "id": "take-4", "name": "Main", "panels": [{ "id": "panel-4", "time": 0.0, "layers": [] }] }] },
+        { "id": "shot-4", "title": "Leave", "duration": 1.0, "selected_take": "take-5", "takes": [{ "id": "take-5", "name": "Main", "panels": [{ "id": "panel-5", "time": 0.0, "layers": [] }] }] }
       ]
     }
   ],
   "cuts": [
-    { "id": "final", "name": "Final", "items": [
-      { "id": "occ-1", "scene_id": "a", "take_id": "t1", "in_frame": 0, "out_frame": null, "timing": "ripple", "slot_frames": 48 },
-      { "id": "occ-2", "scene_id": "b", "take_id": "t1", "in_frame": 0, "out_frame": null, "timing": "ripple", "slot_frames": 48 },
-      { "id": "occ-3", "cut_id": "alt", "in_frame": 0, "out_frame": null, "timing": "ripple", "slot_frames": 96 }
-    ] },
-    { "id": "alt", "name": "Alternate", "items": [
-      { "id": "occ-alt-1", "scene_id": "c", "take_id": "t1", "in_frame": 0, "out_frame": null, "timing": "ripple", "slot_frames": 48 },
-      { "id": "occ-alt-2", "scene_id": "a", "take_id": "t2", "in_frame": 0, "out_frame": null, "timing": "ripple", "slot_frames": 48 }
-    ] }
+    {
+      "id": "cut-main",
+      "name": "Main",
+      "clips": [
+        { "id": "clip-1", "source": { "shot": { "shot": "shot-1" } } },
+        { "id": "clip-2", "source": { "cut": { "cut": "cut-alt" } } }
+      ]
+    },
+    {
+      "id": "cut-alt",
+      "name": "Alt",
+      "clips": [{ "id": "clip-3", "source": { "shot": { "shot": "shot-3", "take": "take-4" } } }]
+    }
   ],
-  "root_cut": "final",
+  "active_cut": "cut-main",
   "stickies": [
-    { "id": "sticky-1", "text": "Direction", "color": "#ffffff", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "author": { "who": "human" }, "kind": "direction", "pinned_to": { "to": "scene", "id": "a" }, "created": "2026-11-06T00:00:00Z", "resolved": false },
-    { "id": "sticky-2", "text": "Question", "color": "#ffffff", "x": 120.0, "y": 0.0, "width": 100.0, "height": 100.0, "author": { "who": "agent", "name": "Rider" }, "kind": "question", "pinned_to": { "to": "keyframe", "scene": "a", "take": "t1", "id": "k1" }, "created": "2026-11-06T00:00:00Z", "resolved": false }
+    {
+      "id": "sticky-1",
+      "text": "Check framing",
+      "kind": "todo",
+      "author": "human",
+      "pin": "panel:shot-1/take-1/panel-1",
+      "resolved": false,
+      "created": "2026-11-07T00:00:00Z"
+    }
   ],
   "layout": {
     "positions": {
-      "a": { "x": 0.0, "y": 0.0 }, "b": { "x": 200.0, "y": 0.0 }, "c": { "x": 400.0, "y": 0.0 }, "alt": { "x": 600.0, "y": 0.0 }, "sticky-1": { "x": 0.0, "y": 200.0 }, "sticky-2": { "x": 200.0, "y": 200.0 }
-    },
-    "viewport": { "x": 0.0, "y": 0.0, "zoom": 1.0 }
+      "shot-1": { "x": 10.0, "y": 20.0 },
+      "cut-alt": { "x": 30.0, "y": 40.0 }
+    }
   }
 }
