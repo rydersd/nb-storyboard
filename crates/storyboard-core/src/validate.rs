@@ -2,7 +2,10 @@ use std::collections::HashSet;
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::{Author, ClipSource, Layer, Pin, Project, ids::is_valid_id, parse_color};
+use crate::{
+    Author, ClipSource, CompileError, Layer, Pin, Project, compile_cut, compile_story,
+    ids::is_valid_id, parse_color,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationIssue {
@@ -328,7 +331,33 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
         position_coordinate(&mut issues, &format!("layout.positions.{id}.x"), position.x);
         position_coordinate(&mut issues, &format!("layout.positions.{id}.y"), position.y);
     }
+    validate_compile_limits(project, &mut issues);
     issues
+}
+
+fn validate_compile_limits(project: &Project, issues: &mut Vec<ValidationIssue>) {
+    compile_limit_issue(issues, "story", compile_story(project));
+    for (index, cut) in project.cuts.iter().enumerate() {
+        compile_limit_issue(
+            issues,
+            &format!("cuts[{index}]"),
+            compile_cut(project, &cut.id),
+        );
+    }
+}
+
+fn compile_limit_issue(
+    issues: &mut Vec<ValidationIssue>,
+    field: &str,
+    result: Result<crate::Compiled, CompileError>,
+) {
+    if let Err(error @ (CompileError::Limit { .. } | CompileError::InvalidDuration { .. })) = result
+    {
+        issues.push(ValidationIssue::new(
+            format!("{field}.compile"),
+            error.to_string(),
+        ));
+    }
 }
 
 fn limit(

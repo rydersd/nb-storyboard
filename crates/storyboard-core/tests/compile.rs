@@ -92,7 +92,10 @@ fn compile_slot_pads_and_cuts() {
     let padded = compile_cut(&project, "cut-alt").unwrap();
     assert_eq!(padded.frames, 30);
     assert!(sample(&padded, 23).is_some());
-    assert!(sample(&padded, 24).is_none(), "the remainder is black padding");
+    assert!(
+        sample(&padded, 24).is_none(),
+        "the remainder is black padding"
+    );
 
     project.cuts[1].clips[0].slot = Some(10);
     let cut = compile_cut(&project, "cut-alt").unwrap();
@@ -147,7 +150,7 @@ fn nested_cuts(depth: usize) -> Project {
         } else {
             cut_clip(format!("clip-{index}"), &format!("cut-{}", index + 1))
         };
-        project.cuts.push(cut(id, vec![clip]));
+        project.cuts.insert(0, cut(id, vec![clip]));
     }
     project.active_cut = Some("cut-0".into());
     project
@@ -176,27 +179,41 @@ fn wide_cut(repetitions: usize) -> Project {
 fn compile_enforces_depth_item_and_duration_limits() {
     assert_eq!(compile_active(&nested_cuts(20)).unwrap().items.len(), 1);
     assert!(compile_active(&nested_cuts(21)).is_err());
+    assert!(
+        validate(&nested_cuts(21))
+            .iter()
+            .any(|issue| issue.message.contains("nesting depth"))
+    );
 
     let wide = wide_cut(10);
     let first = compile_active(&wide).unwrap();
     let second = compile_active(&wide).unwrap();
     assert_eq!(first, second, "wide compilation must be deterministic");
     assert_eq!(first.items.len(), 10_000);
-    assert!(first.items.capacity() <= 10_000, "compiled output is bounded");
+    assert!(
+        first.items.capacity() <= 10_000,
+        "compiled output is bounded"
+    );
     assert!(compile_active(&wide_cut(11)).is_err());
-    assert!(validate(&wide_cut(11))
-        .iter()
-        .any(|issue| issue.message.contains("10000 compiled items")));
+    assert!(
+        validate(&wide_cut(11))
+            .iter()
+            .any(|issue| issue.message.contains("10000 compiled items"))
+    );
 
     let mut long = nested_cuts(2);
     long.scenes[0].shots[0].duration = 3600.0;
-    long.cuts[0].clips = (0..11)
+    long.cuts[0].clips = (0..10)
         .map(|index| cut_clip(format!("long-{index}"), "cut-1"))
         .collect();
+    assert_eq!(compile_active(&long).unwrap().frames, 864_000);
+    long.cuts[0].clips.push(cut_clip("long-10", "cut-1"));
     assert!(compile_active(&long).is_err());
-    assert!(validate(&long)
-        .iter()
-        .any(|issue| issue.message.contains("10 hours")));
+    assert!(
+        validate(&long)
+            .iter()
+            .any(|issue| issue.message.contains("10 hours"))
+    );
 }
 
 #[test]

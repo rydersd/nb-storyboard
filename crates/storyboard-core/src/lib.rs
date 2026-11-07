@@ -1,9 +1,14 @@
 //! The stable, file-format layer for storyboard projects.
 
+pub mod compile;
 pub mod ids;
 pub mod model;
 pub mod validate;
 
+pub use compile::{
+    CompileError, CompileWarning, Compiled, CompiledItem, Sample, compile_active, compile_cut,
+    compile_story, sample,
+};
 pub use model::*;
 pub use validate::{ValidationIssue, validate};
 

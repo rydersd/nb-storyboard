@@ -178,9 +178,7 @@ fn model_keeps_unknown_field_order_in_tagged_objects_across_saves() {
             r#""shot": {
               "shot": "shot-1"
             }"#,
-            &format!(
-                r#""shot": {{"shot": "shot-1", {unknowns}}}, {unknowns}"#
-            ),
+            &format!(r#""shot": {{"shot": "shot-1", {unknowns}}}, {unknowns}"#),
             1,
         )
         .replacen(
@@ -573,7 +571,10 @@ fn point_compaction_applies_only_to_a_real_strokes_points() {
 
     let written = project.to_pretty_json().unwrap();
     assert!(written.contains("\"points\": [[1.0,2.0],[3.0,4.0]]"));
-    assert!(written.contains("\"points\": [\n            1,"), "{written}");
+    assert!(
+        written.contains("\"points\": [\n            1,"),
+        "{written}"
+    );
     assert!(
         written.contains("\"future\": {\n                        \"points\": [\n"),
         "{written}"
