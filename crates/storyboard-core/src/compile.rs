@@ -11,11 +11,22 @@ use std::cell::Cell;
 #[cfg(test)]
 thread_local! {
     static ANALYSIS_STEPS: Cell<usize> = const { Cell::new(0) };
+    static ANALYSIS_STEP_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
 fn analysis_step() {
-    ANALYSIS_STEPS.with(|steps| steps.set(steps.get().saturating_add(1)));
+    ANALYSIS_STEPS.with(|steps| {
+        let next = steps.get().saturating_add(1);
+        steps.set(next);
+        ANALYSIS_STEP_LIMIT.with(|limit| {
+            assert!(
+                limit.get().is_none_or(|maximum| next <= maximum),
+                "cut analysis exceeded the test step limit of {:?}",
+                limit.get()
+            );
+        });
+    });
 }
 
 #[cfg(not(test))]
@@ -29,6 +40,22 @@ fn reset_analysis_steps() {
 #[cfg(test)]
 fn analysis_steps() -> usize {
     ANALYSIS_STEPS.with(Cell::get)
+}
+
+#[cfg(test)]
+struct AnalysisStepGuard;
+
+#[cfg(test)]
+impl Drop for AnalysisStepGuard {
+    fn drop(&mut self) {
+        ANALYSIS_STEP_LIMIT.with(|limit| limit.set(None));
+    }
+}
+
+#[cfg(test)]
+fn limit_analysis_steps(maximum: usize) -> AnalysisStepGuard {
+    ANALYSIS_STEP_LIMIT.with(|limit| limit.set(Some(maximum)));
+    AnalysisStepGuard
 }
 
 pub const MAX_CUT_NESTING: usize = 20;
@@ -863,6 +890,183 @@ mod tests {
             slot: None,
             extra: ExtraFields::default(),
         }
+    }
+
+    fn replace_shots(project: &mut Project, count: usize) {
+        let template = project.scenes[0].shots[0].clone();
+        project.scenes.truncate(1);
+        project.scenes[0].shots = (0..count)
+            .map(|index| {
+                let mut shot = template.clone();
+                shot.id = format!("bulk-shot-{index}");
+                shot.selected_take = format!("bulk-take-{index}");
+                shot.takes.truncate(1);
+                shot.takes[0].id = shot.selected_take.clone();
+                shot
+            })
+            .collect();
+    }
+
+    #[test]
+    fn ten_thousand_cut_cycle_is_rejected_before_analysis() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        project.cuts = (0..10_000)
+            .map(|index| {
+                let next = (index + 1) % 10_000;
+                Cut {
+                    id: format!("cycle-{index}"),
+                    name: String::new(),
+                    clips: vec![cut_clip(format!("cycle-clip-{index}"), format!("cycle-{next}"))],
+                    extra: ExtraFields::default(),
+                }
+            })
+            .collect();
+
+        reset_analysis_steps();
+        let _guard = limit_analysis_steps(0);
+        assert!(matches!(
+            compile_cut(&project, "cycle-0"),
+            Err(CompileError::Limit { ref field, .. }) if field == "cuts"
+        ));
+        assert_eq!(analysis_steps(), 0);
+    }
+
+    #[test]
+    fn one_hundred_thousand_clips_are_rejected_before_analysis() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        project.cuts = vec![Cut {
+            id: "clip-limit".into(),
+            name: String::new(),
+            clips: (0..100_000)
+                .map(|index| cut_clip(format!("bulk-clip-{index}"), format!("target-{index}")))
+                .collect(),
+            extra: ExtraFields::default(),
+        }];
+
+        reset_analysis_steps();
+        let _guard = limit_analysis_steps(0);
+        assert!(matches!(
+            compile_cut(&project, "clip-limit"),
+            Err(CompileError::Limit { ref field, .. }) if field == "cuts[0].clips"
+        ));
+        assert_eq!(analysis_steps(), 0);
+    }
+
+    #[test]
+    fn ten_thousand_clips_over_fifty_thousand_shots_are_rejected_before_analysis() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        replace_shots(&mut project, 50_000);
+        project.cuts = (0..10)
+            .map(|cut_index| Cut {
+                id: format!("bulk-cut-{cut_index}"),
+                name: String::new(),
+                clips: (0..1000)
+                    .map(|clip_index| {
+                        let index = cut_index * 1000 + clip_index;
+                        shot_clip(format!("bulk-clip-{index}"))
+                    })
+                    .collect(),
+                extra: ExtraFields::default(),
+            })
+            .collect();
+
+        reset_analysis_steps();
+        let _guard = limit_analysis_steps(0);
+        assert!(matches!(
+            compile_cut(&project, "bulk-cut-0"),
+            Err(CompileError::Limit { ref field, .. }) if field == "shots"
+        ));
+        assert_eq!(analysis_steps(), 0);
+    }
+
+    #[test]
+    fn validate_rejects_thirty_thousand_cut_chain_without_analysis() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        project.cuts = (0..30_000)
+            .map(|index| Cut {
+                id: format!("validate-chain-{index}"),
+                name: String::new(),
+                clips: vec![cut_clip(
+                    format!("validate-chain-clip-{index}"),
+                    format!("validate-chain-{}", (index + 1) % 30_000),
+                )],
+                extra: ExtraFields::default(),
+            })
+            .collect();
+
+        reset_analysis_steps();
+        let _guard = limit_analysis_steps(0);
+        let issues = crate::validate(&project);
+        assert!(issues.iter().any(|issue| issue.field == "cuts"));
+        assert_eq!(analysis_steps(), 0);
+    }
+
+    #[test]
+    fn one_hundred_cut_cycle_shares_one_report() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        project.cuts = (0..100)
+            .map(|index| Cut {
+                id: format!("shared-cycle-{index}"),
+                name: String::new(),
+                clips: vec![cut_clip(
+                    format!("shared-cycle-clip-{index}"),
+                    format!("shared-cycle-{}", (index + 1) % 100),
+                )],
+                extra: ExtraFields::default(),
+            })
+            .collect();
+        let indices = project
+            .cuts
+            .iter()
+            .enumerate()
+            .map(|(index, cut)| (cut.id.clone(), index))
+            .collect();
+
+        let (_, cycles) = all_cut_postorder(&project, &indices);
+        let first = cycles[0].as_ref().expect("cycle report").as_ptr();
+        assert!(cycles.iter().all(|cycle| {
+            cycle
+                .as_ref()
+                .is_some_and(|report| report.as_ptr() == first)
+        }));
+    }
+
+    #[test]
+    fn one_hundred_cuts_of_one_thousand_clips_analyze_once() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        project.cuts = (0..100)
+            .map(|cut_index| Cut {
+                id: format!("legal-cut-{cut_index}"),
+                name: String::new(),
+                clips: (0..1000)
+                    .map(|clip_index| {
+                        shot_clip(format!("legal-clip-{cut_index}-{clip_index}"))
+                    })
+                    .collect(),
+                extra: ExtraFields::default(),
+            })
+            .collect();
+
+        reset_analysis_steps();
+        let analysis = analyze_cuts(&project);
+        assert!((0..100).all(|index| analysis.check_index(index).is_ok()));
+        assert!(
+            analysis_steps() <= 200_200,
+            "analysis took {} steps",
+            analysis_steps()
+        );
     }
 
     #[test]
