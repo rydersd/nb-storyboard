@@ -449,11 +449,11 @@ pub struct Sticky {
     pub kind: String,
     pub author: Author,
     pub pin: Pin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub resolved: bool,
     pub created: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<String>,
     #[serde(flatten, default)]
     pub extra: ExtraFields,
 }
