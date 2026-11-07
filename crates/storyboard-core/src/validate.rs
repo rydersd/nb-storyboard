@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::{Author, ClipSource, Layer, Pin, Project, ids::is_valid_id};
+use crate::{Author, ClipSource, Layer, Pin, Project, ids::is_valid_id, parse_color};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationIssue {
@@ -152,7 +152,12 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
         }
     }
 
-    limit(&mut issues, "shots", shot_ids.len(), 2000);
+    limit(
+        &mut issues,
+        "shots",
+        project.scenes.iter().map(|scene| scene.shots.len()).sum(),
+        2000,
+    );
     for (scene_index, scene) in project.scenes.iter().enumerate() {
         for (shot_index, shot) in scene.shots.iter().enumerate() {
             if shot.selected_take.is_empty()
@@ -230,17 +235,16 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
                     }
                 }
                 ClipSource::Cut(source)
-                    if !cut_ids.contains(&source.cut)
-                        && !project
-                            .cuts
-                            .iter()
-                            .any(|candidate| candidate.id == source.cut) =>
+                    if !project
+                        .cuts
+                        .iter()
+                        .any(|candidate| candidate.id == source.cut) =>
                 {
                     reference(
                         &mut issues,
                         format!("{path}.source.cut"),
                         "unknown cut",
-                        &cut_ids,
+                        &project.cuts.iter().map(|cut| cut.id.clone()).collect(),
                     );
                 }
                 ClipSource::Cut(_) => {}
@@ -250,7 +254,12 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
     if let Some(active_cut) = &project.active_cut
         && !project.cuts.iter().any(|cut| &cut.id == active_cut)
     {
-        reference(&mut issues, "active_cut", "unknown cut", &cut_ids);
+        reference(
+            &mut issues,
+            "active_cut",
+            "unknown cut",
+            &project.cuts.iter().map(|cut| cut.id.clone()).collect(),
+        );
     }
 
     for (sticky_index, sticky) in project.stickies.iter().enumerate() {
@@ -292,20 +301,20 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
             project,
             &scene_ids,
             &shot_ids,
-            &take_ids,
-            &panel_ids,
-            &layer_ids,
             &cut_ids,
-            &clip_ids,
         );
         if let Some(reply_to) = &sticky.reply_to
-            && !sticky_ids.contains(reply_to)
+            && !project.stickies.iter().any(|sticky| &sticky.id == reply_to)
         {
             reference(
                 &mut issues,
                 format!("{path}.reply_to"),
                 "unknown sticky",
-                &sticky_ids,
+                &project
+                    .stickies
+                    .iter()
+                    .map(|sticky| sticky.id.clone())
+                    .collect(),
             );
         }
     }
@@ -414,7 +423,7 @@ fn required_color(issues: &mut Vec<ValidationIssue>, field: &str, value: &str) {
     }
 }
 fn is_css_color(value: &str) -> bool {
-    value.parse::<csscolorparser::Color>().is_ok()
+    parse_color(value).is_some()
 }
 fn validate_layer(issues: &mut Vec<ValidationIssue>, path: &str, layer: &Layer) {
     if !["image", "text", "solid", "box"].contains(&layer.layer_type.as_str()) {
@@ -549,11 +558,7 @@ fn validate_pin(
     project: &Project,
     scene_ids: &HashSet<String>,
     shot_ids: &HashSet<String>,
-    take_ids: &HashSet<String>,
-    panel_ids: &HashSet<String>,
-    layer_ids: &HashSet<String>,
-    _cut_ids: &HashSet<String>,
-    clip_ids: &HashSet<String>,
+    cut_ids: &HashSet<String>,
 ) {
     let mut valid_for = |values: &HashSet<String>| {
         reference(issues, field, "pin does not resolve", values);
@@ -570,22 +575,29 @@ fn validate_pin(
                 .find(|candidate| candidate.id == *shot)
             {
                 if !shot.takes.iter().any(|candidate| candidate.id == *take) {
-                    valid_for(take_ids);
+                    let valid = shot.takes.iter().map(|take| take.id.clone()).collect();
+                    valid_for(&valid);
                 }
             } else {
                 valid_for(shot_ids);
             }
         }
         Pin::Panel { shot, take, panel } => {
-            let valid = project
+            let Some(shot) = project
                 .scenes
                 .iter()
                 .flat_map(|scene| &scene.shots)
                 .find(|candidate| candidate.id == *shot)
-                .and_then(|shot| shot.takes.iter().find(|candidate| candidate.id == *take))
-                .is_some_and(|take| take.panels.iter().any(|candidate| candidate.id == *panel));
-            if !valid {
-                valid_for(panel_ids);
+            else {
+                return valid_for(shot_ids);
+            };
+            let Some(take) = shot.takes.iter().find(|candidate| candidate.id == *take) else {
+                let valid = shot.takes.iter().map(|take| take.id.clone()).collect();
+                return valid_for(&valid);
+            };
+            if !take.panels.iter().any(|candidate| candidate.id == *panel) {
+                let valid = take.panels.iter().map(|panel| panel.id.clone()).collect();
+                valid_for(&valid);
             }
         }
         Pin::Layer {
@@ -594,26 +606,34 @@ fn validate_pin(
             panel,
             layer,
         } => {
-            let valid = project
+            let Some(shot) = project
                 .scenes
                 .iter()
                 .flat_map(|scene| &scene.shots)
                 .find(|candidate| candidate.id == *shot)
-                .and_then(|shot| shot.takes.iter().find(|candidate| candidate.id == *take))
-                .and_then(|take| take.panels.iter().find(|candidate| candidate.id == *panel))
-                .is_some_and(|panel| panel.layers.iter().any(|candidate| candidate.id == *layer));
-            if !valid {
-                valid_for(layer_ids);
+            else {
+                return valid_for(shot_ids);
+            };
+            let Some(take) = shot.takes.iter().find(|candidate| candidate.id == *take) else {
+                let valid = shot.takes.iter().map(|take| take.id.clone()).collect();
+                return valid_for(&valid);
+            };
+            let Some(panel) = take.panels.iter().find(|candidate| candidate.id == *panel) else {
+                let valid = take.panels.iter().map(|panel| panel.id.clone()).collect();
+                return valid_for(&valid);
+            };
+            if !panel.layers.iter().any(|candidate| candidate.id == *layer) {
+                let valid = panel.layers.iter().map(|layer| layer.id.clone()).collect();
+                valid_for(&valid);
             }
         }
         Pin::Clip { cut, clip } => {
-            let valid = project
-                .cuts
-                .iter()
-                .find(|candidate| candidate.id == *cut)
-                .is_some_and(|cut| cut.clips.iter().any(|candidate| candidate.id == *clip));
-            if !valid {
-                valid_for(clip_ids);
+            let Some(cut) = project.cuts.iter().find(|candidate| candidate.id == *cut) else {
+                return valid_for(cut_ids);
+            };
+            if !cut.clips.iter().any(|candidate| candidate.id == *clip) {
+                let valid = cut.clips.iter().map(|clip| clip.id.clone()).collect();
+                valid_for(&valid);
             }
         }
         _ => {}

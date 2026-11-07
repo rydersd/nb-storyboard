@@ -168,7 +168,7 @@ impl Formatter for ProjectFormatter {
 
     fn end_object_key<W: ?Sized + Write>(&mut self, _writer: &mut W) -> io::Result<()> {
         self.collecting_key = false;
-        self.compact_next_array = self.key.contains("points");
+        self.compact_next_array = self.key == "points";
         Ok(())
     }
 
@@ -423,19 +423,69 @@ impl Serialize for ClipSource {
 impl<'de> Deserialize<'de> for ClipSource {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut map = ExtraFields::deserialize(deserializer)?;
-        if let Some(value) = map.remove("shot") {
-            let mut source =
-                serde_json::from_value::<ShotSource>(value).map_err(D::Error::custom)?;
-            source.source_extra = map;
-            Ok(Self::Shot(source))
-        } else if let Some(value) = map.remove("cut") {
-            let mut source =
-                serde_json::from_value::<CutSource>(value).map_err(D::Error::custom)?;
-            source.source_extra = map;
-            Ok(Self::Cut(source))
-        } else {
-            Err(D::Error::custom("clip source must contain shot or cut"))
+        match (map.remove("shot"), map.remove("cut")) {
+            (Some(value), None) => Ok(Self::Shot(
+                ShotSource::from_wire_value(value, map).map_err(D::Error::custom)?,
+            )),
+            (None, Some(value)) => Ok(Self::Cut(
+                CutSource::from_wire_value(value, map).map_err(D::Error::custom)?,
+            )),
+            (Some(_), Some(_)) => Err(D::Error::custom(
+                "clip source must contain exactly one of shot or cut",
+            )),
+            (None, None) => Err(D::Error::custom("clip source must contain shot or cut")),
         }
+    }
+}
+
+impl ShotSource {
+    fn from_wire_value(value: Value, source_extra: ExtraFields) -> Result<Self, String> {
+        let mut fields = object_fields(value, "shot source")?;
+        Ok(Self {
+            shot: required_string(&mut fields, "shot", "shot source")?,
+            take: optional_string(&mut fields, "take", "shot source")?,
+            extra: fields,
+            source_extra,
+        })
+    }
+}
+
+impl CutSource {
+    fn from_wire_value(value: Value, source_extra: ExtraFields) -> Result<Self, String> {
+        let mut fields = object_fields(value, "cut source")?;
+        Ok(Self {
+            cut: required_string(&mut fields, "cut", "cut source")?,
+            extra: fields,
+            source_extra,
+        })
+    }
+}
+
+fn object_fields(value: Value, kind: &str) -> Result<ExtraFields, String> {
+    value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("{kind} must be an object"))
+}
+
+fn required_string(fields: &mut ExtraFields, key: &str, kind: &str) -> Result<String, String> {
+    fields
+        .remove(key)
+        .and_then(|value| value.as_str().map(ToOwned::to_owned))
+        .ok_or_else(|| format!("{kind} requires a string {key}"))
+}
+
+fn optional_string(
+    fields: &mut ExtraFields,
+    key: &str,
+    kind: &str,
+) -> Result<Option<String>, String> {
+    match fields.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|value| Some(value.to_owned()))
+            .ok_or_else(|| format!("{kind} {key} must be a string or null")),
     }
 }
 
@@ -501,12 +551,20 @@ impl<'de> Deserialize<'de> for Author {
         if value == Value::String("human".into()) {
             return Ok(Self::Human);
         }
-        let mut map = ExtraFields::deserialize(value).map_err(D::Error::custom)?;
+        let mut map = object_fields(value, "author").map_err(D::Error::custom)?;
         let agent = map
             .remove("agent")
             .ok_or_else(|| D::Error::custom("author must be human or an agent object"))?;
-        let agent = serde_json::from_value(agent).map_err(D::Error::custom)?;
-        Ok(Self::Agent { agent, extra: map })
+        let mut agent_fields = object_fields(agent, "agent author").map_err(D::Error::custom)?;
+        let name =
+            required_string(&mut agent_fields, "name", "agent author").map_err(D::Error::custom)?;
+        Ok(Self::Agent {
+            agent: AgentAuthor {
+                name,
+                extra: agent_fields,
+            },
+            extra: map,
+        })
     }
 }
 
@@ -616,8 +674,8 @@ impl schemars::JsonSchema for ClipSource {
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         wire_schema(serde_json::json!({
             "oneOf": [
-                {"type": "object", "required": ["shot"], "properties": {"shot": {"type": "object", "required": ["shot"], "properties": {"shot": {"type": "string"}, "take": {"type": "string"}}}}},
-                {"type": "object", "required": ["cut"], "properties": {"cut": {"type": "object", "required": ["cut"], "properties": {"cut": {"type": "string"}}}}}
+                {"type": "object", "required": ["shot"], "not": {"required": ["cut"]}, "properties": {"shot": {"type": "object", "required": ["shot"], "properties": {"shot": {"type": "string"}, "take": {"type": ["string", "null"]}}}}},
+                {"type": "object", "required": ["cut"], "not": {"required": ["shot"]}, "properties": {"cut": {"type": "object", "required": ["cut"], "properties": {"cut": {"type": "string"}}}}}
             ]
         }))
     }

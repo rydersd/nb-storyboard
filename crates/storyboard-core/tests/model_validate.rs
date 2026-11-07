@@ -76,9 +76,14 @@ fn model_keeps_unknown_fields_everywhere() {
 fn model_writes_id_first_and_omits_empty() {
     let project = fixture();
     let written = project.to_pretty_json().unwrap();
-    let scene = written.find("\"id\": \"scene-1\"").unwrap();
-    let title = scene + written[scene..].find("\"title\"").unwrap();
-    assert!(scene < title, "scene id must precede its title");
+    let value = serde_json::to_value(project).unwrap();
+    let scene_keys: Vec<_> = value["scenes"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(scene_keys.first(), Some(&"id"), "scene id must be first");
     assert!(!written.contains("\"action\": \"\""));
     assert!(!written.contains("\"refs\": []"));
     assert!(!written.contains("\"layers\": []"));
@@ -547,6 +552,32 @@ fn validate_reference_options_are_complete_and_scoped() {
         .expect("bad take issue");
     assert_eq!(bad_take.valid, ["take-4"]);
     assert!(!bad_take.valid.contains(&"take-3".to_owned()));
+}
+
+#[test]
+fn validate_pin_reference_options_are_scoped() {
+    let cases = [
+        ("take:shot-1/missing", ["take-1", "take-2"].as_slice()),
+        ("panel:shot-1/take-1/missing", ["panel-1"].as_slice()),
+        (
+            "layer:shot-1/take-1/panel-1/missing",
+            ["layer-1"].as_slice(),
+        ),
+        ("clip:cut-main/missing", ["clip-1", "clip-2"].as_slice()),
+        (
+            "clip:missing-cut/missing",
+            ["cut-alt", "cut-main"].as_slice(),
+        ),
+    ];
+    for (pin, expected) in cases {
+        let mut project = fixture();
+        project.stickies[0].pin = storyboard_core::Pin::parse(pin).unwrap();
+        let issue = validate(&project)
+            .into_iter()
+            .find(|issue| issue.field == "stickies[0].pin")
+            .expect(pin);
+        assert_eq!(issue.valid, expected, "{pin}");
+    }
 }
 
 #[test]

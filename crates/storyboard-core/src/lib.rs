@@ -6,3 +6,8 @@ pub mod validate;
 
 pub use model::*;
 pub use validate::{ValidationIssue, validate};
+
+/// Parses exactly the SVG/CSS color subset accepted by the renderer.
+pub fn parse_color(value: &str) -> Option<svgtypes::Color> {
+    value.parse().ok()
+}
