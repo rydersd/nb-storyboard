@@ -302,7 +302,7 @@ fn crop_image(image: Pixmap, crop: Crop) -> Result<Pixmap, RenderError> {
 }
 
 fn pixmap_from_rgba(mut pixels: Vec<u8>, width: u32, height: u32) -> Result<Pixmap, RenderError> {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = u16::from(pixel[3]);
         pixel[0] = (u16::from(pixel[0]) * alpha / 255) as u8;
         pixel[1] = (u16::from(pixel[1]) * alpha / 255) as u8;

@@ -48,7 +48,7 @@ History and conflict responses use compact operation summaries by default. To in
 
 ## Claude Code and Codex
 
-The MCP server uses stdio and is configured per invocation, without permanent machine registration. With the project above and a debug binary built by the CLI command, use the commands proven in [the compositor and MCP spike](wiki/decisions/2026-11-spike-compositor-and-mcp.md):
+The MCP server uses stdio and is configured per invocation, without permanent machine registration. With the project above and a debug binary built by the CLI command, use these commands:
 
 ```sh
 BIN="$(pwd)/target/debug/storyboard"
