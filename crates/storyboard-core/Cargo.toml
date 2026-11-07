@@ -23,6 +23,7 @@ cosmic-text = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 svgtypes.workspace = true
 schemars = { workspace = true, optional = true }
+csscolorparser.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

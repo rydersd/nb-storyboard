@@ -1,646 +1,427 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::{
-    Author, CompileError, Cut, Layer, LayerKind, MAX_FONT_SIZE, MAX_LAYER_GEOMETRY, Pin, Project,
-    Source, StickyKind, compile::compile_cut_with_memo, is_safe_media_path, is_valid_id,
-    parse_color,
-};
+use crate::{Author, ClipSource, Layer, Project, ids::is_valid_id};
 
-const MAX_DIMENSION: u32 = 8192;
-const MAX_SCENES: usize = 200;
-const MAX_CUTS: usize = 100;
-const MAX_TAKES_PER_SCENE: usize = 100;
-const MAX_ITEMS_PER_CUT: usize = 1000;
-const MAX_DURATION_SECONDS: f64 = 3600.0;
-pub(crate) const MAX_CUT_FRAMES_MULTIPLIER: u64 = 36_000;
-const MAX_TEXT_CHARS: usize = 20_000;
-const MAX_POSITION: f64 = 100_000.0;
-pub const MAX_CUT_DEPTH: usize = 20;
-
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-pub struct Issue {
-    pub path: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationIssue {
+    pub field: String,
     pub message: String,
+    pub valid: Vec<String>,
 }
 
-/// Validates every document-wide invariant before a storyboard is written.
-pub fn validate(project: &Project) -> Result<(), Vec<Issue>> {
+impl ValidationIssue {
+    fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            message: message.into(),
+            valid: Vec::new(),
+        }
+    }
+
+    fn options(field: impl Into<String>, message: impl Into<String>, valid: &[&str]) -> Self {
+        Self {
+            field: field.into(),
+            message: message.into(),
+            valid: valid.iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+/// Validates every static document rule at once. Cross-reference checks are deliberately
+/// here as well, so later writers have one gate before they persist a document.
+pub fn validate(project: &Project) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
-    macro_rules! fail {
-        ($path:expr, $message:expr $(,)?) => {
-            issues.push(Issue {
-                path: ($path).into(),
-                message: ($message).into(),
-            });
-        };
+    if project.schema != "nb-storyboard/v1" {
+        issues.push(ValidationIssue::options(
+            "schema",
+            "unsupported schema",
+            &["nb-storyboard/v1"],
+        ));
     }
+    if ![24, 25, 30, 60].contains(&project.fps) {
+        issues.push(ValidationIssue::options(
+            "fps",
+            "fps must be one of the supported frame rates",
+            &["24", "25", "30", "60"],
+        ));
+    }
+    limit(&mut issues, "scenes", project.scenes.len(), 500);
+    dimension(&mut issues, "format.width", project.format.width);
+    dimension(&mut issues, "format.height", project.format.height);
 
-    if project.schema != crate::SCHEMA {
-        fail!("schema", "schema must be storyboard/v1");
-    }
-    if !matches!(project.fps, 24 | 25 | 30 | 60) {
-        fail!("fps", "fps must be 24, 25, 30, or 60");
-    }
-    if !(1..=MAX_DIMENSION).contains(&project.format.width)
-        || !(1..=MAX_DIMENSION).contains(&project.format.height)
-    {
-        fail!("format", "format dimensions must be between 1 and 8192");
-    }
-    if project.scenes.is_empty() || project.scenes.len() > MAX_SCENES {
-        fail!("scenes", "projects require between 1 and 200 scenes");
-    }
-    if project.cuts.is_empty() || project.cuts.len() > MAX_CUTS {
-        fail!("cuts", "projects require between 1 and 100 cuts");
-    }
+    let mut scene_ids = HashSet::new();
+    let mut shot_ids = HashSet::new();
+    let mut take_ids = HashSet::new();
+    let mut panel_ids = HashSet::new();
+    let mut layer_ids = HashSet::new();
+    let mut cut_ids = HashSet::new();
+    let mut clip_ids = HashSet::new();
+    let mut sticky_ids = HashSet::new();
 
-    let mut scenes = HashMap::new();
     for (scene_index, scene) in project.scenes.iter().enumerate() {
-        let path = format!("scenes/{scene_index}");
-        if !is_valid_id(&scene.id) || scenes.insert(scene.id.as_str(), scene).is_some() {
-            fail!(path.clone(), "scene id must be unique and valid");
-        }
-        if scene.takes.is_empty() || scene.takes.len() > MAX_TAKES_PER_SCENE {
-            fail!(path.clone(), "scenes require between 1 and 100 takes");
-        }
-
-        let mut take_ids = HashSet::new();
-        for (take_index, take) in scene.takes.iter().enumerate() {
-            let take_path = format!("{path}/takes/{take_index}");
-            if !is_valid_id(&take.id) || !take_ids.insert(&take.id) {
-                fail!(
-                    take_path.clone(),
-                    "take id must be unique and valid within its scene"
-                );
+        let path = format!("scenes[{scene_index}]");
+        id(
+            &mut issues,
+            &mut scene_ids,
+            &format!("{path}.id"),
+            &scene.id,
+        );
+        limit(
+            &mut issues,
+            format!("{path}.shots"),
+            scene.shots.len(),
+            2000,
+        );
+        for (shot_index, shot) in scene.shots.iter().enumerate() {
+            let path = format!("{path}.shots[{shot_index}]");
+            id(&mut issues, &mut shot_ids, &format!("{path}.id"), &shot.id);
+            text(&mut issues, &format!("{path}.title"), &shot.title);
+            text(&mut issues, &format!("{path}.action"), &shot.action);
+            text(&mut issues, &format!("{path}.dialogue"), &shot.dialogue);
+            text(&mut issues, &format!("{path}.speaker"), &shot.speaker);
+            text(&mut issues, &format!("{path}.camera"), &shot.camera);
+            text(&mut issues, &format!("{path}.notes"), &shot.notes);
+            if !shot.duration.is_finite() || !(0.0..=3600.0).contains(&shot.duration) {
+                issues.push(ValidationIssue::new(
+                    format!("{path}.duration"),
+                    "duration must be from 0 to 3600 seconds",
+                ));
             }
-            if take.name.len() > 200 {
-                fail!(
-                    take_path.clone(),
-                    "take names may not exceed 200 characters"
-                );
+            if !["draft", "review", "approved", "changes"].contains(&shot.status.as_str()) {
+                issues.push(ValidationIssue::options(
+                    format!("{path}.status"),
+                    "invalid shot status",
+                    &["draft", "review", "approved", "changes"],
+                ));
             }
-            if !take.body.duration.is_finite()
-                || take.body.duration <= 0.0
-                || take.body.duration > MAX_DURATION_SECONDS
+            limit(&mut issues, format!("{path}.takes"), shot.takes.len(), 100);
+            if !shot.selected_take.is_empty()
+                && !shot.takes.iter().any(|take| take.id == shot.selected_take)
             {
-                fail!(
-                    take_path.clone(),
-                    "take duration must be between zero and one hour"
-                );
+                issues.push(ValidationIssue::new(
+                    format!("{path}.selected_take"),
+                    "selected take does not belong to this shot",
+                ));
             }
-            if take.body.keyframes.is_empty() {
-                fail!(take_path.clone(), "takes require at least one keyframe");
-            }
-            for (field, value) in [
-                ("voice", &take.body.text.voice),
-                ("action", &take.body.text.action),
-                ("production", &take.body.text.production),
-                ("target", &take.body.text.target),
-                ("continuity", &take.body.text.continuity),
-                ("speaker", &take.body.text.speaker),
-                ("persona", &take.body.text.persona),
-                ("status", &take.body.text.status),
-            ] {
-                if exceeds_text_limit(value) {
-                    fail!(
-                        format!("{take_path}/body/text/{field}"),
-                        "text may not exceed 20000 characters"
+            paths(&mut issues, &format!("{path}.refs"), &shot.refs);
+            for (take_index, take) in shot.takes.iter().enumerate() {
+                let path = format!("{path}.takes[{take_index}]");
+                id(&mut issues, &mut take_ids, &format!("{path}.id"), &take.id);
+                text(&mut issues, &format!("{path}.name"), &take.name);
+                paths(&mut issues, &format!("{path}.refs"), &take.refs);
+                for (panel_index, panel) in take.panels.iter().enumerate() {
+                    let path = format!("{path}.panels[{panel_index}]");
+                    id(
+                        &mut issues,
+                        &mut panel_ids,
+                        &format!("{path}.id"),
+                        &panel.id,
                     );
-                }
-            }
-
-            let mut keyframe_ids = HashSet::new();
-            for (keyframe_index, keyframe) in take.body.keyframes.iter().enumerate() {
-                let keyframe_path = format!("{take_path}/keyframes/{keyframe_index}");
-                if !is_valid_id(&keyframe.id) || !keyframe_ids.insert(&keyframe.id) {
-                    fail!(
-                        keyframe_path.clone(),
-                        "keyframe id must be unique and valid within its take",
+                    text(&mut issues, &format!("{path}.title"), &panel.title);
+                    text(&mut issues, &format!("{path}.direction"), &panel.direction);
+                    color(
+                        &mut issues,
+                        &format!("{path}.background"),
+                        &panel.background,
                     );
-                }
-                if !keyframe.time.is_finite()
-                    || keyframe.time < 0.0
-                    || keyframe.time > take.body.duration
-                {
-                    fail!(
-                        keyframe_path.clone(),
-                        "keyframe time must be within its take"
-                    );
-                }
-                if !is_safe_style(&keyframe.background) {
-                    fail!(
-                        keyframe_path.clone(),
-                        "keyframe background contains unsafe CSS"
-                    );
-                }
-                if parse_color(&keyframe.background).is_none() {
-                    fail!(
-                        keyframe_path.clone(),
-                        "keyframe background must be a supported color"
-                    );
-                }
-                if exceeds_text_limit(&keyframe.title) {
-                    fail!(
-                        keyframe_path.clone(),
-                        "text may not exceed 20000 characters"
-                    );
-                }
-                if exceeds_text_limit(&keyframe.direction) {
-                    fail!(
-                        keyframe_path.clone(),
-                        "text may not exceed 20000 characters"
-                    );
-                }
-
-                let mut layer_ids = HashSet::new();
-                for (layer_index, layer) in keyframe.layers.iter().enumerate() {
-                    let layer_path = format!("{keyframe_path}/layers/{layer_index}");
-                    validate_layer(layer, &layer_path, &mut issues);
-                    if !is_valid_id(&layer.id) || !layer_ids.insert(&layer.id) {
-                        fail!(
-                            layer_path,
-                            "layer id must be unique and valid within its keyframe"
+                    if !panel.time.is_finite() || panel.time < 0.0 || panel.time >= shot.duration {
+                        issues.push(ValidationIssue::new(
+                            format!("{path}.time"),
+                            "panel time must be within the shot duration",
+                        ));
+                    }
+                    for (layer_index, layer) in panel.layers.iter().enumerate() {
+                        let path = format!("{path}.layers[{layer_index}]");
+                        id(
+                            &mut issues,
+                            &mut layer_ids,
+                            &format!("{path}.id"),
+                            &layer.id,
                         );
+                        validate_layer(&mut issues, &path, layer);
+                    }
+                    for (stroke_index, stroke) in panel.strokes.iter().enumerate() {
+                        let path = format!("{path}.strokes[{stroke_index}]");
+                        color(&mut issues, &format!("{path}.color"), &stroke.color);
+                        geometry(&mut issues, &format!("{path}.width"), stroke.width);
+                        for (point_index, point) in stroke.points.iter().enumerate() {
+                            geometry(
+                                &mut issues,
+                                &format!("{path}.points[{point_index}][0]"),
+                                point[0],
+                            );
+                            geometry(
+                                &mut issues,
+                                &format!("{path}.points[{point_index}][1]"),
+                                point[1],
+                            );
+                        }
                     }
                 }
-                for (stroke_index, stroke) in keyframe.strokes.iter().enumerate() {
-                    if stroke
-                        .points
-                        .iter()
-                        .any(|point| !point[0].is_finite() || !point[1].is_finite())
+            }
+        }
+    }
+
+    limit(&mut issues, "cuts", project.cuts.len(), 100);
+    for (cut_index, cut) in project.cuts.iter().enumerate() {
+        let path = format!("cuts[{cut_index}]");
+        id(&mut issues, &mut cut_ids, &format!("{path}.id"), &cut.id);
+        text(&mut issues, &format!("{path}.name"), &cut.name);
+        limit(&mut issues, format!("{path}.clips"), cut.clips.len(), 1000);
+        for (clip_index, clip) in cut.clips.iter().enumerate() {
+            let path = format!("{path}.clips[{clip_index}]");
+            id(&mut issues, &mut clip_ids, &format!("{path}.id"), &clip.id);
+            match &clip.source {
+                ClipSource::Shot(source) => {
+                    if !shot_ids.contains(&source.shot) {
+                        issues.push(ValidationIssue::new(
+                            format!("{path}.source.shot"),
+                            "unknown shot",
+                        ));
+                    }
+                    if let Some(take) = &source.take
+                        && !take_ids.contains(take)
                     {
-                        fail!(
-                            format!("{keyframe_path}/strokes/{stroke_index}"),
-                            "stroke points must be finite",
-                        );
+                        issues.push(ValidationIssue::new(
+                            format!("{path}.source.shot.take"),
+                            "unknown take",
+                        ));
                     }
                 }
+                ClipSource::Cut(source)
+                    if !cut_ids.contains(&source.cut)
+                        && !project
+                            .cuts
+                            .iter()
+                            .any(|candidate| candidate.id == source.cut) =>
+                {
+                    issues.push(ValidationIssue::new(
+                        format!("{path}.source.cut"),
+                        "unknown cut",
+                    ));
+                }
+                ClipSource::Cut(_) => {}
             }
         }
     }
-
-    let mut layout_ids: HashSet<&str> = scenes.keys().copied().collect();
-    let mut cuts = HashMap::new();
-    for (cut_index, cut) in project.cuts.iter().enumerate() {
-        let path = format!("cuts/{cut_index}");
-        if !is_valid_id(&cut.id) || cuts.insert(cut.id.as_str(), cut).is_some() {
-            fail!(path.clone(), "cut id must be unique and valid");
-        }
-        if !layout_ids.insert(&cut.id) {
-            fail!(path, "scene, cut, and sticky ids must be globally unique");
-        }
-    }
-
-    let mut occurrence_ids = HashSet::new();
-    for (cut_index, cut) in project.cuts.iter().enumerate() {
-        let path = format!("cuts/{cut_index}");
-        if cut.items.len() > MAX_ITEMS_PER_CUT {
-            fail!(path.clone(), "cuts may not contain more than 1000 items");
-        }
-        for (item_index, item) in cut.items.iter().enumerate() {
-            let item_path = format!("cuts/{}/items/{item_index}", cut.id);
-            if !is_valid_id(&item.id) || !occurrence_ids.insert(&item.id) {
-                fail!(
-                    item_path.clone(),
-                    "occurrence id must be globally unique and valid"
-                );
-            }
-            if matches!(item.out_frame, Some(out_frame) if out_frame <= item.in_frame) {
-                fail!(item_path.clone(), "out_frame must be after in_frame");
-            }
-            if item.slot_frames == 0
-                || item.slot_frames > u64::from(project.fps) * MAX_CUT_FRAMES_MULTIPLIER
-            {
-                fail!(
-                    item_path.clone(),
-                    "slot_frames must be within the ten-hour limit"
-                );
-            }
-            match &item.source {
-                Source::Scene { scene_id, take_id } => {
-                    let take_exists = scenes
-                        .get(scene_id.as_str())
-                        .is_some_and(|scene| scene.takes.iter().any(|take| take.id == *take_id));
-                    if !take_exists {
-                        fail!(item_path, "scene or take reference is missing");
-                    }
-                }
-                Source::Cut { cut_id } => {
-                    if !cuts.contains_key(cut_id.as_str()) {
-                        fail!(item_path, "nested cut reference is missing");
-                    }
-                }
-            }
-        }
-    }
-
-    if !cuts.contains_key(project.root_cut.as_str()) {
-        fail!("root_cut", "root cut reference is missing");
-    }
-
-    // The cut-count violation above is sufficient for oversized documents. Skipping the
-    // recursive walk keeps validation itself bounded while reporting that violation.
-    let issue_count_before_cut_graph = issues.len();
-    if project.cuts.len() <= MAX_CUTS {
-        validate_cut_graphs(&project.cuts, &cuts, &mut issues);
-    }
-
-    if project.cuts.len() <= MAX_CUTS && issues.len() == issue_count_before_cut_graph {
-        let mut compile_memo = HashMap::new();
-        for cut in &project.cuts {
-            match compile_cut_with_memo(project, &cut.id, &mut compile_memo) {
-                Ok(_) => {}
-                Err(CompileError::TooLong) => {
-                    fail!(
-                        format!("cuts/{}", cut.id),
-                        "compiled cut exceeds the ten-hour limit"
-                    );
-                }
-                Err(CompileError::TooManySegments) => {
-                    fail!(
-                        format!("cuts/{}", cut.id),
-                        "compiled cut exceeds 10000 segments"
-                    );
-                }
-                Err(CompileError::TrimExceedsSource(occurrence_id)) => {
-                    fail!(
-                        format!("cuts/{}", cut.id),
-                        format!("compiled cut trim exceeds source at {occurrence_id}")
-                    );
-                }
-                // Graph validation already reports cycles before compilation.
-                Err(CompileError::Cycle) => {}
-                // Reference validation already reports these at their occurrence paths.
-                Err(CompileError::MissingCut(_)) | Err(CompileError::MissingTake(_)) => {}
-            }
-        }
+    if let Some(active_cut) = &project.active_cut
+        && !project.cuts.iter().any(|cut| &cut.id == active_cut)
+    {
+        issues.push(ValidationIssue::new("active_cut", "unknown cut"));
     }
 
     for (sticky_index, sticky) in project.stickies.iter().enumerate() {
-        let path = format!("stickies/{}", sticky.id);
-        if !is_valid_id(&sticky.id)
-            || project
-                .stickies
-                .iter()
-                .take(sticky_index)
-                .any(|other| other.id == sticky.id)
+        let path = format!("stickies[{sticky_index}]");
+        id(
+            &mut issues,
+            &mut sticky_ids,
+            &format!("{path}.id"),
+            &sticky.id,
+        );
+        text(&mut issues, &format!("{path}.text"), &sticky.text);
+        if !["note", "todo", "question"].contains(&sticky.kind.as_str()) {
+            issues.push(ValidationIssue::options(
+                format!("{path}.kind"),
+                "invalid sticky kind",
+                &["note", "todo", "question"],
+            ));
+        }
+        if let Author::Agent { agent } = &sticky.author
+            && agent.name.len() > 200
         {
-            fail!(path.clone(), "sticky id must be unique and valid");
+            issues.push(ValidationIssue::new(
+                format!("{path}.author.agent.name"),
+                "author name may not exceed 200 bytes",
+            ));
         }
-        if !layout_ids.insert(&sticky.id) {
-            fail!(
-                path.clone(),
-                "scene, cut, and sticky ids must be globally unique"
-            );
+        if OffsetDateTime::parse(&sticky.created, &Rfc3339).is_err() {
+            issues.push(ValidationIssue::new(
+                format!("{path}.created"),
+                "created must be an RFC 3339 UTC timestamp",
+            ));
         }
-        if !is_valid_rect(sticky.x, sticky.y, sticky.width, sticky.height) {
-            fail!(
-                path.clone(),
-                "sticky geometry must be finite with positive size"
-            );
+        if !valid_pin(&sticky.pin.0) {
+            issues.push(ValidationIssue::new(format!("{path}.pin"), "invalid pin"));
         }
-        if sticky.x.abs() > MAX_POSITION || sticky.y.abs() > MAX_POSITION {
-            fail!(path.clone(), "sticky position must be within 100000");
-        }
-        if exceeds_text_limit(&sticky.text) {
-            fail!(path.clone(), "text may not exceed 20000 characters");
-        }
-        if !is_safe_style(&sticky.color) {
-            fail!(path.clone(), "sticky color contains unsafe CSS");
-        }
-        if parse_color(&sticky.color).is_none() {
-            fail!(path.clone(), "sticky color must be a supported color");
-        }
-        if !is_rfc3339(&sticky.created) {
-            fail!(path.clone(), "sticky created must be RFC 3339");
-        }
-        if let Err(message) = validate_author(&sticky.author) {
-            fail!(path.clone(), message);
-        }
-        if matches!(sticky.kind, StickyKind::Todo | StickyKind::Question) && sticky.text.is_empty()
-        {
-            fail!(path.clone(), "todo and question stickies require text");
-        }
-        validate_pin(&sticky.pinned_to, &path, &scenes, &cuts, &mut issues);
     }
-
     for (id, position) in &project.layout.positions {
-        if !is_valid_id(id)
-            || !position.x.is_finite()
-            || !position.y.is_finite()
-            || position.x.abs() > MAX_POSITION
-            || position.y.abs() > MAX_POSITION
-        {
-            fail!(
-                format!("layout/positions/{id}"),
-                "layout position is invalid"
-            );
+        if !is_valid_id(id) {
+            issues.push(ValidationIssue::new(
+                format!("layout.positions.{id}"),
+                "invalid position id",
+            ));
         }
+        geometry(&mut issues, &format!("layout.positions.{id}.x"), position.x);
+        geometry(&mut issues, &format!("layout.positions.{id}.y"), position.y);
     }
-    let viewport = &project.layout.viewport;
-    if !viewport.x.is_finite()
-        || !viewport.y.is_finite()
-        || !viewport.zoom.is_finite()
-        || !(0.2..=2.0).contains(&viewport.zoom)
-    {
-        fail!(
-            "layout/viewport",
-            "viewport must be finite with zoom from 0.2 to 2"
-        );
-    }
-
-    if issues.is_empty() {
-        Ok(())
-    } else {
-        Err(issues)
-    }
+    issues
 }
 
-fn validate_layer(layer: &Layer, path: &str, issues: &mut Vec<Issue>) {
-    if !is_valid_rect(layer.x, layer.y, layer.width, layer.height) {
-        add_issue(
-            issues,
-            path,
-            "layer geometry must be finite with positive size",
-        );
+fn limit(
+    issues: &mut Vec<ValidationIssue>,
+    field: impl Into<String>,
+    length: usize,
+    maximum: usize,
+) {
+    if length > maximum {
+        issues.push(ValidationIssue::new(
+            field,
+            format!("at most {maximum} items are allowed"),
+        ));
     }
-    if [layer.x, layer.y, layer.width, layer.height]
-        .into_iter()
-        .any(|value| value.abs() > MAX_LAYER_GEOMETRY)
-    {
-        add_issue(issues, path, "layer geometry must be within 1000000");
+}
+fn dimension(issues: &mut Vec<ValidationIssue>, field: &str, value: u32) {
+    if !(1..=8192).contains(&value) {
+        issues.push(ValidationIssue::new(
+            field,
+            "format dimensions must be from 1 to 8192",
+        ));
     }
-    if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
-        add_issue(issues, path, "layer opacity must be from 0 to 1");
+}
+fn id(issues: &mut Vec<ValidationIssue>, seen: &mut HashSet<String>, field: &str, value: &str) {
+    if !is_valid_id(value) {
+        issues.push(ValidationIssue::new(
+            field,
+            "id must be 1 to 160 ASCII letters, digits, '_', '.' or '-' and not reserved",
+        ));
     }
-    if exceeds_text_limit(&layer.label) {
-        add_issue(issues, path, "text may not exceed 20000 characters");
+    if !seen.insert(value.into()) {
+        issues.push(ValidationIssue::new(
+            field,
+            "id must be unique within its kind",
+        ));
     }
-    match &layer.kind {
-        LayerKind::Image { src, .. } => {
-            if !is_safe_media_path(src) {
-                add_issue(issues, path, "layer source must be project-contained media");
-            }
-        }
-        LayerKind::Text {
-            text,
-            font_size,
-            weight,
-            align,
-            color,
-            ..
-        } => {
-            if !font_size.is_finite() || *font_size <= 0.0 {
-                add_issue(issues, path, "text font_size must be finite and positive");
-            } else if *font_size > MAX_FONT_SIZE {
-                add_issue(issues, path, "text font_size must be no more than 4096");
-            }
-            if exceeds_text_limit(text) {
-                add_issue(issues, path, "text may not exceed 20000 characters");
-            }
-            if !is_safe_style(weight) || !is_safe_style(align) || !is_safe_style(color) {
-                add_issue(issues, path, "layer style contains unsafe CSS");
-            }
-            if parse_color(color).is_none() {
-                add_issue(issues, path, "text color must be a supported color");
-            }
-        }
-        LayerKind::Solid { fill } => {
-            if !is_safe_style(fill) {
-                add_issue(issues, path, "layer style contains unsafe CSS");
-            }
-            if parse_color(fill).is_none() {
-                add_issue(issues, path, "solid fill must be a supported color");
-            }
-        }
-        LayerKind::Box => {
-            if layer
-                .extra
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .is_none()
-            {
-                add_issue(issues, path, "box layers require a type");
-            }
+}
+fn text(issues: &mut Vec<ValidationIssue>, field: &str, value: &str) {
+    if value.len() > 20_000 {
+        issues.push(ValidationIssue::new(
+            field,
+            "text may not exceed 20000 characters",
+        ));
+    }
+}
+fn paths(issues: &mut Vec<ValidationIssue>, field: &str, values: &[String]) {
+    for (index, value) in values.iter().enumerate() {
+        if !valid_path(value) {
+            issues.push(ValidationIssue::new(format!("{field}[{index}]"), "path must be relative, 1 to 1000 characters, without ':', '\\', controls, or '..' segments"));
         }
     }
-    for key in [
-        "color",
-        "fill",
-        "fontWeight",
-        "textAlign",
-        "objectFit",
-        "objectPosition",
+}
+fn valid_path(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 1000
+        && !value.starts_with('/')
+        && !value.contains(':')
+        && !value.contains('\\')
+        && !value.chars().any(char::is_control)
+        && !value.split('/').any(|segment| segment == "..")
+}
+fn geometry(issues: &mut Vec<ValidationIssue>, field: &str, value: f64) {
+    if !value.is_finite() || value.abs() > 1_000_000.0 {
+        issues.push(ValidationIssue::new(
+            field,
+            "geometry must be finite and within 1000000",
+        ));
+    }
+}
+fn color(issues: &mut Vec<ValidationIssue>, field: &str, value: &str) {
+    if !value.is_empty() && !is_css_color(value) {
+        issues.push(ValidationIssue::new(
+            field,
+            "color must parse as a CSS color",
+        ));
+    }
+}
+fn is_css_color(value: &str) -> bool {
+    value.parse::<csscolorparser::Color>().is_ok()
+}
+fn validate_layer(issues: &mut Vec<ValidationIssue>, path: &str, layer: &Layer) {
+    if !["image", "text", "solid", "box"].contains(&layer.layer_type.as_str()) {
+        issues.push(ValidationIssue::options(
+            format!("{path}.type"),
+            "invalid layer type",
+            &["image", "text", "solid", "box"],
+        ));
+    }
+    for (name, value) in [
+        ("x", layer.x),
+        ("y", layer.y),
+        ("width", layer.width),
+        ("height", layer.height),
+        ("opacity", layer.opacity),
     ] {
-        let Some(value) = layer.extra.get(key) else {
-            continue;
-        };
-        match value {
-            serde_json::Value::String(value) if !is_safe_style(value) => {
-                add_issue(issues, path, "layer style contains unsafe CSS");
-            }
-            serde_json::Value::String(value)
-                if matches!(key, "color" | "fill") && parse_color(value).is_none() =>
-            {
-                add_issue(issues, path, "layer color must be a supported color");
-            }
-            serde_json::Value::String(_) => {}
-            serde_json::Value::Number(_) if key == "fontWeight" => {}
-            _ => add_issue(issues, path, "layer style must be a string"),
-        }
+        geometry(issues, &format!("{path}.{name}"), value);
     }
-    if let Some(value) = layer.extra.get("src") {
-        match value {
-            serde_json::Value::String(value) if !is_safe_media_path(value) => {
-                add_issue(issues, path, "layer source must be project-contained media");
-            }
-            serde_json::Value::String(_) => {}
-            _ => add_issue(issues, path, "layer source must be a string"),
-        }
+    text(issues, &format!("{path}.label"), &layer.label);
+    if let Some(src) = &layer.src
+        && !valid_path(src)
+    {
+        issues.push(ValidationIssue::new(
+            format!("{path}.src"),
+            "invalid source path",
+        ));
+    }
+    if let Some(fit) = &layer.fit
+        && !["contain", "cover", "fill"].contains(&fit.as_str())
+    {
+        issues.push(ValidationIssue::options(
+            format!("{path}.fit"),
+            "invalid image fit",
+            &["contain", "cover", "fill"],
+        ));
+    }
+    if let Some(text_value) = &layer.text {
+        text(issues, &format!("{path}.text"), text_value);
+    }
+    if let Some(size) = layer.font_size
+        && (!size.is_finite() || !(0.0..=4096.0).contains(&size))
+    {
+        issues.push(ValidationIssue::new(
+            format!("{path}.font_size"),
+            "font size must be from 0 to 4096",
+        ));
+    }
+    if let Some(weight) = &layer.weight
+        && !["regular", "bold"].contains(&weight.as_str())
+    {
+        issues.push(ValidationIssue::options(
+            format!("{path}.weight"),
+            "invalid text weight",
+            &["regular", "bold"],
+        ));
+    }
+    if let Some(align) = &layer.align
+        && !["left", "center", "right"].contains(&align.as_str())
+    {
+        issues.push(ValidationIssue::options(
+            format!("{path}.align"),
+            "invalid text alignment",
+            &["left", "center", "right"],
+        ));
+    }
+    if let Some(color_value) = &layer.color {
+        color(issues, &format!("{path}.color"), color_value);
+    }
+    if let Some(fill) = &layer.fill {
+        color(issues, &format!("{path}.fill"), fill);
     }
 }
-
-pub fn validate_author(author: &Author) -> Result<(), &'static str> {
-    match author {
-        Author::Human => Ok(()),
-        Author::Agent { name } if !name.is_empty() && name.len() <= 200 => Ok(()),
-        Author::Agent { .. } => Err("agent author name must be between 1 and 200 bytes"),
+fn valid_pin(value: &str) -> bool {
+    if value == "none" {
+        return true;
     }
-}
-
-fn is_valid_rect(x: f64, y: f64, width: f64, height: f64) -> bool {
-    x.is_finite()
-        && y.is_finite()
-        && width.is_finite()
-        && height.is_finite()
-        && width > 0.0
-        && height > 0.0
-}
-
-fn is_safe_style(value: &str) -> bool {
-    if value.contains([';', '{', '}']) {
+    let Some((kind, rest)) = value.split_once(':') else {
         return false;
-    }
-    let lowercase = value.to_ascii_lowercase();
-    lowercase.match_indices("url").all(|(index, _)| {
-        !lowercase[index + 3..]
-            .trim_start_matches(char::is_whitespace)
-            .starts_with('(')
-    })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CutVisit {
-    White,
-    Gray,
-    Black,
-}
-
-fn validate_cut_graphs<'a>(
-    ordered_cuts: &'a [Cut],
-    cuts: &HashMap<&'a str, &'a Cut>,
-    issues: &mut Vec<Issue>,
-) {
-    let mut visits = HashMap::new();
-    let mut max_depths = HashMap::new();
-    let mut cycle_reports = HashSet::new();
-    let mut depth_reports = HashSet::new();
-    for cut in ordered_cuts {
-        validate_cut_graph(
-            cut.id.as_str(),
-            cuts,
-            &mut visits,
-            &mut max_depths,
-            &mut cycle_reports,
-            &mut depth_reports,
-            issues,
-        );
-    }
-}
-
-fn validate_cut_graph<'a>(
-    cut_id: &'a str,
-    cuts: &HashMap<&'a str, &'a Cut>,
-    visits: &mut HashMap<&'a str, CutVisit>,
-    max_depths: &mut HashMap<&'a str, usize>,
-    cycle_reports: &mut HashSet<&'a str>,
-    depth_reports: &mut HashSet<&'a str>,
-    issues: &mut Vec<Issue>,
-) {
-    match visits.get(cut_id).copied().unwrap_or(CutVisit::White) {
-        CutVisit::Black => return,
-        CutVisit::Gray => return,
-        CutVisit::White => {}
-    }
-
-    visits.insert(cut_id, CutVisit::Gray);
-    let Some(cut) = cuts.get(cut_id) else {
-        return;
     };
-    let mut maximum_child_depth = 0;
-    for item in &cut.items {
-        let Source::Cut { cut_id: child_id } = &item.source else {
-            continue;
-        };
-        let Some(child) = cuts.get(child_id.as_str()) else {
-            continue;
-        };
-        match visits
-            .get(child.id.as_str())
-            .copied()
-            .unwrap_or(CutVisit::White)
-        {
-            CutVisit::Gray => {
-                if cycle_reports.insert(cut.id.as_str()) {
-                    add_issue(
-                        issues,
-                        format!("cuts/{}", cut.id),
-                        "cuts may not contain cycles",
-                    );
-                }
-            }
-            CutVisit::White => {
-                validate_cut_graph(
-                    child.id.as_str(),
-                    cuts,
-                    visits,
-                    max_depths,
-                    cycle_reports,
-                    depth_reports,
-                    issues,
-                );
-                maximum_child_depth = maximum_child_depth.max(
-                    max_depths
-                        .get(child.id.as_str())
-                        .copied()
-                        .unwrap_or_default(),
-                );
-            }
-            CutVisit::Black => {
-                maximum_child_depth = maximum_child_depth.max(
-                    max_depths
-                        .get(child.id.as_str())
-                        .copied()
-                        .unwrap_or_default(),
-                );
-            }
-        }
-    }
-    let maximum_depth = maximum_child_depth + 1;
-    max_depths.insert(cut_id, maximum_depth);
-    visits.insert(cut_id, CutVisit::Black);
-    if maximum_depth > MAX_CUT_DEPTH && depth_reports.insert(cut.id.as_str()) {
-        add_issue(
-            issues,
-            format!("cuts/{}", cut.id),
-            "cuts may not exceed 20 nesting levels",
-        );
-    }
-}
-
-fn validate_pin(
-    pin: &Pin,
-    path: &str,
-    scenes: &HashMap<&str, &crate::Scene>,
-    cuts: &HashMap<&str, &Cut>,
-    issues: &mut Vec<Issue>,
-) {
-    let valid = match pin {
-        Pin::None => true,
-        Pin::Scene { id } => scenes.contains_key(id.as_str()),
-        Pin::Occurrence { cut, id } => cuts
-            .get(cut.as_str())
-            .is_some_and(|entry| entry.items.iter().any(|item| item.id == *id)),
-        Pin::Keyframe { scene, take, id } => scenes.get(scene.as_str()).is_some_and(|entry| {
-            entry.takes.iter().any(|candidate| {
-                candidate.id == *take
-                    && candidate
-                        .body
-                        .keyframes
-                        .iter()
-                        .any(|keyframe| keyframe.id == *id)
-            })
-        }),
+    let expected = match kind {
+        "scene" | "shot" => 1,
+        "take" => 2,
+        "panel" => 3,
+        "layer" => 4,
+        "clip" => 2,
+        _ => return false,
     };
-    if !valid {
-        add_issue(issues, path, "sticky pin reference is missing");
-    }
-}
-
-fn add_issue(issues: &mut Vec<Issue>, path: impl Into<String>, message: impl Into<String>) {
-    issues.push(Issue {
-        path: path.into(),
-        message: message.into(),
-    });
-}
-
-fn exceeds_text_limit(value: &str) -> bool {
-    value.chars().count() > MAX_TEXT_CHARS
-}
-
-fn is_rfc3339(value: &str) -> bool {
-    OffsetDateTime::parse(value, &Rfc3339).is_ok()
+    rest.split('/').count() == expected && rest.split('/').all(is_valid_id)
 }

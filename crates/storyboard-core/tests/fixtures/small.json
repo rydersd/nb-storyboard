@@ -41,7 +41,7 @@
                     {
                       "color": "white",
                       "width": 2.0,
-                      "points": [[1.0, 2.0], [3.0, 4.0]]
+                      "points": [[1.0,2.0],[3.0,4.0]]
                     }
                   ]
                 }
@@ -60,15 +60,69 @@
             }
           ]
         },
-        { "id": "shot-2", "title": "Look", "duration": 1.0, "selected_take": "take-3", "takes": [{ "id": "take-3", "name": "Main", "panels": [{ "id": "panel-3", "time": 0.0, "layers": [] }] }] }
+        {
+          "id": "shot-2",
+          "title": "Look",
+          "duration": 1.0,
+          "selected_take": "take-3",
+          "takes": [
+            {
+              "id": "take-3",
+              "name": "Main",
+              "panels": [
+                {
+                  "id": "panel-3",
+                  "time": 0.0,
+                  "layers": []
+                }
+              ]
+            }
+          ]
+        }
       ]
     },
     {
       "id": "scene-2",
       "title": "Exit",
       "shots": [
-        { "id": "shot-3", "title": "Turn", "duration": 1.0, "selected_take": "take-4", "takes": [{ "id": "take-4", "name": "Main", "panels": [{ "id": "panel-4", "time": 0.0, "layers": [] }] }] },
-        { "id": "shot-4", "title": "Leave", "duration": 1.0, "selected_take": "take-5", "takes": [{ "id": "take-5", "name": "Main", "panels": [{ "id": "panel-5", "time": 0.0, "layers": [] }] }] }
+        {
+          "id": "shot-3",
+          "title": "Turn",
+          "duration": 1.0,
+          "selected_take": "take-4",
+          "takes": [
+            {
+              "id": "take-4",
+              "name": "Main",
+              "panels": [
+                {
+                  "id": "panel-4",
+                  "time": 0.0,
+                  "layers": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "shot-4",
+          "title": "Leave",
+          "duration": 1.0,
+          "selected_take": "take-5",
+          "takes": [
+            {
+              "id": "take-5",
+              "name": "Main",
+              "panels": [
+                {
+                  "id": "panel-5",
+                  "time": 0.0,
+                  "layers": []
+                }
+              ]
+            }
+          ]
+        }
       ]
     }
   ],
@@ -77,14 +131,38 @@
       "id": "cut-main",
       "name": "Main",
       "clips": [
-        { "id": "clip-1", "source": { "shot": { "shot": "shot-1" } } },
-        { "id": "clip-2", "source": { "cut": { "cut": "cut-alt" } } }
+        {
+          "id": "clip-1",
+          "source": {
+            "shot": {
+              "shot": "shot-1"
+            }
+          }
+        },
+        {
+          "id": "clip-2",
+          "source": {
+            "cut": {
+              "cut": "cut-alt"
+            }
+          }
+        }
       ]
     },
     {
       "id": "cut-alt",
       "name": "Alt",
-      "clips": [{ "id": "clip-3", "source": { "shot": { "shot": "shot-3", "take": "take-4" } } }]
+      "clips": [
+        {
+          "id": "clip-3",
+          "source": {
+            "shot": {
+              "shot": "shot-3",
+              "take": "take-4"
+            }
+          }
+        }
+      ]
     }
   ],
   "active_cut": "cut-main",
@@ -95,14 +173,19 @@
       "kind": "todo",
       "author": "human",
       "pin": "panel:shot-1/take-1/panel-1",
-      "resolved": false,
       "created": "2026-11-07T00:00:00Z"
     }
   ],
   "layout": {
     "positions": {
-      "shot-1": { "x": 10.0, "y": 20.0 },
-      "cut-alt": { "x": 30.0, "y": 40.0 }
+      "cut-alt": {
+        "x": 30.0,
+        "y": 40.0
+      },
+      "shot-1": {
+        "x": 10.0,
+        "y": 20.0
+      }
     }
   }
 }
