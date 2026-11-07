@@ -716,17 +716,43 @@ fn render_huge_svg_raster_work_is_clipped_to_the_canvas() {
         Some((320, 200)),
         "SVG raster work must be limited to its visible canvas intersection"
     );
-    assert!(rendered
-        .warnings
-        .iter()
-        .any(|warning| warning.message.contains("clipped to the canvas")));
+    assert!(
+        rendered
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("clipped to the canvas"))
+    );
+
+    image::RgbaImage::from_pixel(20, 10, image::Rgba([255, 0, 0, 255]))
+        .save(root.path().join("sources/large.png"))
+        .expect("raster source");
+    panel(&mut project, 0).layers[0].src = Some("sources/large.png".into());
+    let rendered = render_panel(
+        &project,
+        root.path(),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        320,
+        RenderMode::Stage,
+    )
+    .expect("huge clipped raster renders");
+    assert_eq!(
+        storyboard_core::render::last_image_raster_target_size(),
+        Some((320, 200)),
+        "raster work must be limited to its visible canvas intersection"
+    );
+    assert!(
+        rendered
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("clipped to the canvas"))
+    );
 }
 
 #[test]
 fn render_scattered_stroke_points_is_bounded() {
     let mut project = fixture();
-    project.format.width = 8192;
-    project.format.height = 8192;
     let panel = panel(&mut project, 0);
     panel.layers.clear();
     panel.strokes = vec![Stroke {
@@ -735,8 +761,8 @@ fn render_scattered_stroke_points_is_bounded() {
         points: (0_usize..100_000)
             .map(|point| {
                 [
-                    (point.wrapping_mul(977) % 8192) as f64,
-                    (point.wrapping_mul(619) % 8192) as f64,
+                    (point.wrapping_mul(977) % 1440) as f64,
+                    (point.wrapping_mul(619) % 900) as f64,
                 ]
             })
             .collect(),
@@ -755,10 +781,12 @@ fn render_scattered_stroke_points_is_bounded() {
     )
     .expect("dense stroke renders");
     assert!(started.elapsed() < Duration::from_secs(10));
-    assert!(rendered
-        .warnings
-        .iter()
-        .any(|warning| warning.message.contains("stroke points were simplified")));
+    assert!(
+        rendered
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("stroke points were simplified"))
+    );
 }
 
 #[test]

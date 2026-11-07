@@ -7,19 +7,35 @@ use cosmic_text::{
     Align, Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache,
     Weight, fontdb,
 };
-use image::ImageReader;
+use image::{
+    ColorType, ImageEncoder, ImageReader,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tiny_skia::{
-    Color, IntSize, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke as SkiaStroke,
-    Transform,
+    Color, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke as SkiaStroke, Transform,
 };
 
 use crate::{Compiled, Layer, Panel, Project, Shot, Take, parse_color};
 
 const MAX_CANVAS_PIXELS: u64 = 64_000_000;
+const MAX_STROKE_PATH_POINTS: usize = 4;
 const FONT: &[u8] = include_bytes!("NotoSans-Variable.ttf");
 const _: &[u8] = include_bytes!("OFL.txt");
+
+thread_local! { static LAST_IMAGE_RASTER_TARGET: RefCell<Option<(u32, u32)>> = const { RefCell::new(None) }; }
+
+/// Test-only observation point for the image intermediate selected by the most recent render on
+/// this thread. It is deliberately hidden from generated documentation.
+#[doc(hidden)]
+pub fn last_image_raster_target_size() -> Option<(u32, u32)> {
+    LAST_IMAGE_RASTER_TARGET.with(|target| *target.borrow())
+}
+
+fn record_image_raster_target_size(width: u32, height: u32) {
+    LAST_IMAGE_RASTER_TARGET.with(|target| *target.borrow_mut() = Some((width, height)));
+}
 
 /// The stage is the panel image; board adds its contextual caption beneath it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,10 +334,12 @@ fn fit_cut_sheet_width(
 
 fn encoded(pixmap: Pixmap, warnings: Vec<Warning>) -> Result<Rendered, RenderError> {
     let (width, height) = (pixmap.width(), pixmap.height());
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::NoFilter)
+        .write_image(pixmap.data(), width, height, ColorType::Rgba8.into())
+        .map_err(|error| RenderError::encode(error.to_string()))?;
     Ok(Rendered {
-        png: pixmap
-            .encode_png()
-            .map_err(|error| RenderError::encode(error.to_string()))?,
+        png,
         width,
         height,
         warnings,
@@ -670,7 +688,7 @@ fn draw_layer(
                 });
                 return;
             }
-            let maximum_size = pixmap.width().min(pixmap.height()).min(128) as f32;
+            let maximum_size = image_height as f32;
             let size = requested_size.min(maximum_size.max(1.0));
             if size < requested_size {
                 warnings.push(Warning {
@@ -829,11 +847,50 @@ fn draw_image(
         rect.x() + (rect.width() - draw_width) / 2.0,
         rect.y() + (rect.height() - draw_height) / 2.0,
     );
-    let target_width = draw_width.ceil().max(1.0) as u32;
-    let target_height = draw_height.ceil().max(1.0) as u32;
+    let Some((visible, clipped_to_canvas)) =
+        visible_image_rect(pixmap, rect, x, y, draw_width, draw_height)
+    else {
+        warnings.push(Warning {
+            field: field.into(),
+            message: "image layer is outside the canvas".into(),
+        });
+        return;
+    };
+    if clipped_to_canvas {
+        warnings.push(Warning {
+            field: field.into(),
+            message: "image raster work was clipped to the canvas".into(),
+        });
+    }
+    let target_width = visible.width().ceil().max(1.0) as u32;
+    let target_height = visible.height().ceil().max(1.0) as u32;
+    record_image_raster_target_size(target_width, target_height);
+    let source_left = (visible.x() - x) * source_width / draw_width;
+    let source_top = (visible.y() - y) * source_height / draw_height;
+    let source_visible_width = visible.width() * source_width / draw_width;
+    let source_visible_height = visible.height() * source_height / draw_height;
     let source = match source {
-        Some(source) => downsample_area(&source, target_width, target_height),
-        None => rasterize_svg(&path, target_width, target_height),
+        Some(source) => resample_area(
+            &source,
+            source_left,
+            source_top,
+            source_visible_width,
+            source_visible_height,
+            target_width,
+            target_height,
+        ),
+        None => rasterize_svg(
+            &path,
+            ImageRasterPlacement {
+                x,
+                y,
+                draw_width,
+                draw_height,
+                visible,
+                target_width,
+                target_height,
+            },
+        ),
     };
     let Some(source) = source else {
         warning_box(pixmap, rect, layer, &format!("missing: {src}"), scale);
@@ -844,7 +901,6 @@ fn draw_image(
         return;
     };
     let (source_width, source_height) = (source.width() as f32, source.height() as f32);
-    let mask = layer_mask(pixmap.width(), pixmap.height(), rect);
     pixmap.draw_pixmap(
         0,
         0,
@@ -855,30 +911,44 @@ fn draw_image(
             ..Default::default()
         },
         Transform::from_row(
-            draw_width / source_width,
+            visible.width() / source_width,
             0.0,
             0.0,
-            draw_height / source_height,
-            x,
-            y,
+            visible.height() / source_height,
+            visible.x(),
+            visible.y(),
         ),
-        mask.as_ref(),
+        None,
     );
 }
 
-fn layer_mask(width: u32, height: u32, rect: Rect) -> Option<Mask> {
-    let (width_usize, height_usize) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
-    let mut data = vec![0; width_usize.checked_mul(height_usize)?];
-    let left = rect.x().floor().max(0.0) as usize;
-    let top = rect.y().floor().max(0.0) as usize;
-    let right = (rect.x() + rect.width()).ceil().min(width as f32) as usize;
-    let bottom = (rect.y() + rect.height()).ceil().min(height as f32) as usize;
-    for row in top..bottom {
-        let start = row.checked_mul(width_usize)?.checked_add(left)?;
-        let end = row.checked_mul(width_usize)?.checked_add(right)?;
-        data.get_mut(start..end)?.fill(255);
-    }
-    Mask::from_vec(data, IntSize::from_wh(width, height)?)
+fn visible_image_rect(
+    pixmap: &Pixmap,
+    layer: Rect,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> Option<(Rect, bool)> {
+    let layer_left = x.max(layer.x());
+    let layer_top = y.max(layer.y());
+    let layer_right = (x + width).min(layer.x() + layer.width());
+    let layer_bottom = (y + height).min(layer.y() + layer.height());
+    let canvas_left = layer_left.max(0.0);
+    let canvas_top = layer_top.max(0.0);
+    let canvas_right = layer_right.min(pixmap.width() as f32);
+    let canvas_bottom = layer_bottom.min(pixmap.height() as f32);
+    (canvas_left < canvas_right && canvas_top < canvas_bottom)
+        .then(|| {
+            (
+                Rect::from_ltrb(canvas_left, canvas_top, canvas_right, canvas_bottom),
+                canvas_left > layer_left
+                    || canvas_top > layer_top
+                    || canvas_right < layer_right
+                    || canvas_bottom < layer_bottom,
+            )
+        })
+        .and_then(|(rect, clipped)| rect.map(|rect| (rect, clipped)))
 }
 fn contained_file(root: &Path, src: &str) -> Result<PathBuf, ()> {
     if Path::new(src).is_absolute() {
@@ -943,14 +1013,31 @@ fn svg_dimensions(path: &Path) -> Result<(f32, f32), ()> {
         .ok_or(())
 }
 
-fn rasterize_svg(path: &Path, width: u32, height: u32) -> Option<Pixmap> {
+struct ImageRasterPlacement {
+    x: f32,
+    y: f32,
+    draw_width: f32,
+    draw_height: f32,
+    visible: Rect,
+    target_width: u32,
+    target_height: u32,
+}
+
+fn rasterize_svg(path: &Path, placement: ImageRasterPlacement) -> Option<Pixmap> {
     let data = fs::read(path).ok()?;
     let tree = resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default()).ok()?;
     let size = tree.size();
-    let mut pixmap = Pixmap::new(width, height)?;
+    let mut pixmap = Pixmap::new(placement.target_width, placement.target_height)?;
     resvg::render(
         &tree,
-        Transform::from_scale(width as f32 / size.width(), height as f32 / size.height()),
+        Transform::from_row(
+            placement.draw_width / size.width(),
+            0.0,
+            0.0,
+            placement.draw_height / size.height(),
+            placement.x - placement.visible.x(),
+            placement.y - placement.visible.y(),
+        ),
         &mut pixmap.as_mut(),
     );
     Some(pixmap)
@@ -958,25 +1045,41 @@ fn rasterize_svg(path: &Path, width: u32, height: u32) -> Option<Pixmap> {
 
 /// Uses area averaging before the final draw. A one-pixel source line therefore still affects
 /// its destination pixel instead of disappearing between bicubic sample points.
-fn downsample_area(source: &Pixmap, target_width: u32, target_height: u32) -> Option<Pixmap> {
-    if target_width >= source.width() && target_height >= source.height() {
+fn resample_area(
+    source: &Pixmap,
+    source_left: f32,
+    source_top: f32,
+    source_width: f32,
+    source_height: f32,
+    target_width: u32,
+    target_height: u32,
+) -> Option<Pixmap> {
+    if source_left == 0.0
+        && source_top == 0.0
+        && source_width == source.width() as f32
+        && source_height == source.height() as f32
+        && target_width >= source.width()
+        && target_height >= source.height()
+    {
         return Some(source.clone());
     }
     let mut target = Pixmap::new(target_width, target_height)?;
-    let source_width = source.width() as f32;
-    let source_height = source.height() as f32;
     for target_y in 0..target_height {
-        let top = target_y as f32 * source_height / target_height as f32;
-        let bottom = (target_y + 1) as f32 * source_height / target_height as f32;
+        let top = source_top + target_y as f32 * source_height / target_height as f32;
+        let bottom = source_top + (target_y + 1) as f32 * source_height / target_height as f32;
         for target_x in 0..target_width {
-            let left = target_x as f32 * source_width / target_width as f32;
-            let right = (target_x + 1) as f32 * source_width / target_width as f32;
+            let left = source_left + target_x as f32 * source_width / target_width as f32;
+            let right = source_left + (target_x + 1) as f32 * source_width / target_width as f32;
             let mut channels = [0.0; 4];
             let mut weight = 0.0;
-            for source_y in top.floor() as u32..bottom.ceil() as u32 {
+            for source_y in
+                top.floor().max(0.0) as u32..bottom.ceil().min(source.height() as f32) as u32
+            {
                 let y_weight =
                     (bottom.min((source_y + 1) as f32) - top.max(source_y as f32)).max(0.0);
-                for source_x in left.floor() as u32..right.ceil() as u32 {
+                for source_x in
+                    left.floor().max(0.0) as u32..right.ceil().min(source.width() as f32) as u32
+                {
                     let x_weight =
                         (right.min((source_x + 1) as f32) - left.max(source_x as f32)).max(0.0);
                     let sample_weight = x_weight * y_weight;
@@ -1036,6 +1139,7 @@ fn draw_strokes(
     field_prefix: &str,
     warnings: &mut Vec<Warning>,
 ) {
+    let mut remaining_points = MAX_STROKE_PATH_POINTS;
     for (index, stroke) in panel.strokes.iter().enumerate() {
         if stroke.points.len() < 2 {
             warnings.push(Warning {
@@ -1044,15 +1148,31 @@ fn draw_strokes(
             });
             continue;
         }
+        let field = format!("{field_prefix}[{index}]");
+        let (points, simplified) = simplify_stroke_points(&stroke.points, scale, remaining_points);
+        if simplified {
+            warnings.push(Warning {
+                field: field.clone(),
+                message: "stroke points were simplified to bound render work".into(),
+            });
+        }
+        remaining_points = remaining_points.saturating_sub(points.len());
+        if points.len() < 2 {
+            warnings.push(Warning {
+                field,
+                message: "stroke has no remaining render budget".into(),
+            });
+            continue;
+        }
         let mut builder = PathBuilder::new();
-        let first = stroke.points[0];
-        builder.move_to(first[0] as f32 * scale, first[1] as f32 * scale);
-        for point in &stroke.points[1..] {
-            builder.line_to(point[0] as f32 * scale, point[1] as f32 * scale);
+        let first = points[0];
+        builder.move_to(first[0], first[1]);
+        for point in &points[1..] {
+            builder.line_to(point[0], point[1]);
         }
         let Some(path) = builder.finish() else {
             warnings.push(Warning {
-                field: format!("{field_prefix}[{index}]"),
+                field,
                 message: "unsupported stroke points".into(),
             });
             continue;
@@ -1077,6 +1197,32 @@ fn draw_strokes(
         }
         pixmap.stroke_path(&path, &paint, &style, Transform::identity(), None);
     }
+}
+
+fn simplify_stroke_points(points: &[[f64; 2]], scale: f32, limit: usize) -> (Vec<[f32; 2]>, bool) {
+    let mut kept = Vec::with_capacity(points.len().min(limit.max(2)));
+    for point in points {
+        let output = [point[0] as f32 * scale, point[1] as f32 * scale];
+        if kept.last().is_none_or(|previous: &[f32; 2]| {
+            let dx = output[0] - previous[0];
+            let dy = output[1] - previous[1];
+            dx.mul_add(dx, dy * dy) >= 0.25
+        }) {
+            kept.push(output);
+        }
+    }
+    let simplified = kept.len() != points.len();
+    if kept.len() <= limit {
+        return (kept, simplified);
+    }
+    if limit < 2 {
+        return (Vec::new(), true);
+    }
+    let last = kept.len() - 1;
+    let sampled = (0..limit)
+        .map(|slot| kept[slot * last / (limit - 1)])
+        .collect();
+    (sampled, true)
 }
 fn empty_placeholder(pixmap: &mut Pixmap, width: u32, height: u32) {
     let rect = Rect::from_xywh(
