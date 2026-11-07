@@ -85,6 +85,74 @@ fn model_writes_id_first_and_omits_empty() {
 }
 
 #[test]
+fn model_preserves_large_unknown_numbers_in_tagged_objects() {
+    let numbers = [
+        "1234567890123456789",
+        "12345678901234567890",
+        "123456789012345678901234567890",
+        "1234567890123456789012345678901234567890123",
+        "123456789012345678901234567890.123456789012345678901234567890",
+    ];
+    for number in numbers {
+        for (tag, replacement, direct_pointer, nested_pointer, outer_pointer) in [
+            (
+                "shot",
+                format!(
+                    "\"shot\": {{\"shot\": \"shot-1\", \"unknown\": {number}, \"nested\": {{\"unknown\": {number}}}}}, \"outer_unknown\": {number}"
+                ),
+                "/cuts/0/clips/0/source/shot/unknown",
+                "/cuts/0/clips/0/source/shot/nested/unknown",
+                "/cuts/0/clips/0/source/outer_unknown",
+            ),
+            (
+                "cut",
+                format!(
+                    "\"cut\": {{\"cut\": \"cut-alt\", \"unknown\": {number}, \"nested\": {{\"unknown\": {number}}}}}, \"outer_unknown\": {number}"
+                ),
+                "/cuts/0/clips/1/source/cut/unknown",
+                "/cuts/0/clips/1/source/cut/nested/unknown",
+                "/cuts/0/clips/1/source/outer_unknown",
+            ),
+            (
+                "agent",
+                r#""author": {"agent": {"name": "agent", "unknown": NUMBER, "nested": {"unknown": NUMBER}}, "outer_unknown": NUMBER}"#
+                    .replace("NUMBER", number),
+                "/stickies/0/author/agent/unknown",
+                "/stickies/0/author/agent/nested/unknown",
+                "/stickies/0/author/outer_unknown",
+            ),
+        ] {
+            let input = match tag {
+                "shot" => SMALL.replacen(
+                    "\"shot\": {\n              \"shot\": \"shot-1\"\n            }",
+                    &replacement,
+                    1,
+                ),
+                "cut" => SMALL.replacen(
+                    "\"cut\": {\n              \"cut\": \"cut-alt\"\n            }",
+                    &replacement,
+                    1,
+                ),
+                "agent" => SMALL.replacen("\"author\": \"human\"", &replacement, 1),
+                _ => unreachable!(),
+            };
+            let project: Project = serde_json::from_str(&input)
+                .unwrap_or_else(|error| panic!("{tag} rejected {number}: {error}"));
+            let written: serde_json::Value =
+                serde_json::from_str(&project.to_pretty_json().unwrap()).unwrap();
+            for pointer in [direct_pointer, nested_pointer, outer_pointer] {
+                assert!(
+                    written
+                        .pointer(pointer)
+                        .is_some_and(serde_json::Value::is_number),
+                    "{tag} did not retain {number} at {pointer}: {written}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn model_strings_round_trip_byte_identically_across_repeated_saves() {
     let input = SMALL.replace("\"Small\"", "\"Café — see [1, 2] and [3 4]\"");
     let first: Project = serde_json::from_str(&input).unwrap();
@@ -219,12 +287,17 @@ fn validate_limit_shots() {
 #[test]
 fn validate_limit_takes() {
     let mut project = fixture();
-    project.scenes[0].shots[0].takes =
-        std::iter::repeat_n(project.scenes[0].shots[0].takes[0].clone(), 101).collect();
+    project.scenes[0].shots[0].takes = (0..101)
+        .map(|index| {
+            let mut take = project.scenes[0].shots[0].takes[0].clone();
+            take.id = format!("take-{index}");
+            take
+        })
+        .collect();
     assert!(
         validate(&project)
             .iter()
-            .any(|issue| issue.field.contains("takes"))
+            .any(|issue| issue.field == "scenes[0].shots[0].takes")
     );
 }
 
@@ -238,11 +311,17 @@ fn validate_limit_cuts() {
 #[test]
 fn validate_limit_clips() {
     let mut project = fixture();
-    project.cuts[0].clips = std::iter::repeat_n(project.cuts[0].clips[0].clone(), 1001).collect();
+    project.cuts[0].clips = (0..1001)
+        .map(|index| {
+            let mut clip = project.cuts[0].clips[0].clone();
+            clip.id = format!("clip-{index}");
+            clip
+        })
+        .collect();
     assert!(
         validate(&project)
             .iter()
-            .any(|issue| issue.field.contains("clips"))
+            .any(|issue| issue.field == "cuts[0].clips")
     );
 }
 
@@ -286,11 +365,16 @@ fn validate_format_minimum_and_positions_limit() {
 fn validate_limit_geometry() {
     let mut project = fixture();
     project.scenes[0].shots[0].takes[0].panels[0].layers[0].x = 1_000_001.0;
-    assert!(
-        validate(&project)
-            .iter()
-            .any(|issue| issue.field.ends_with(".x"))
-    );
+    project.scenes[0].shots[0].takes[0].panels[0].layers[0].width = 1_000_001.0;
+    project.scenes[0].shots[0].takes[0].panels[0].layers[0].height = 1_000_001.0;
+    let issues = validate(&project);
+    for field in [
+        "scenes[0].shots[0].takes[0].panels[0].layers[0].x",
+        "scenes[0].shots[0].takes[0].panels[0].layers[0].width",
+        "scenes[0].shots[0].takes[0].panels[0].layers[0].height",
+    ] {
+        assert!(issues.iter().any(|issue| issue.field == field), "{field}");
+    }
 }
 
 #[test]
@@ -396,6 +480,117 @@ fn stroke_points_stay_on_one_line_at_any_length() {
         .find(|line| line.contains("\"points\""))
         .expect("points line");
     assert!(points.contains("[99.0,99.0]"));
+}
+
+#[test]
+fn only_stroke_points_are_compacted() {
+    let mut project = fixture();
+    project.scenes[0].shots[0].takes[0].panels[0]
+        .extra
+        .insert("points_hint".into(), serde_json::json!([1, 2]));
+    let written = project.to_pretty_json().unwrap();
+    assert!(written.contains("\"points\": [[1.0,2.0],[3.0,4.0]]"));
+    assert!(
+        written.contains("\"points_hint\": [\n"),
+        "only a stroke's points field may be compact: {written}"
+    );
+}
+
+#[test]
+fn validate_shot_limit_counts_duplicate_ids() {
+    let mut project = fixture();
+    let duplicate = project.scenes[0].shots[0].clone();
+    project.scenes[0].shots = std::iter::repeat_n(duplicate, 2001).collect();
+    assert!(
+        validate(&project)
+            .iter()
+            .any(|issue| issue.field == "shots")
+    );
+}
+
+#[test]
+fn validate_later_sticky_reply_is_valid() {
+    let mut project = fixture();
+    project.stickies[0].reply_to = Some("sticky-2".into());
+    let mut later = project.stickies[0].clone();
+    later.id = "sticky-2".into();
+    later.reply_to = None;
+    project.stickies.push(later);
+    assert!(
+        !validate(&project)
+            .iter()
+            .any(|issue| issue.field == "stickies[0].reply_to")
+    );
+}
+
+#[test]
+fn validate_reference_options_are_complete_and_scoped() {
+    let mut project = fixture();
+    project.cuts[0].clips[0].source =
+        storyboard_core::ClipSource::Cut(storyboard_core::CutSource {
+            cut: "missing-cut".into(),
+            extra: Default::default(),
+            source_extra: Default::default(),
+        });
+    if let storyboard_core::ClipSource::Shot(source) = &mut project.cuts[1].clips[0].source {
+        source.take = Some("take-3".into());
+    }
+    let issues = validate(&project);
+    let unknown_cut = issues
+        .iter()
+        .find(|issue| issue.field == "cuts[0].clips[0].source.cut")
+        .expect("unknown cut issue");
+    assert_eq!(unknown_cut.valid, ["cut-alt", "cut-main"]);
+    let bad_take = issues
+        .iter()
+        .find(|issue| issue.field == "cuts[1].clips[0].source.shot.take")
+        .expect("bad take issue");
+    assert_eq!(bad_take.valid, ["take-4"]);
+    assert!(!bad_take.valid.contains(&"take-3".to_owned()));
+}
+
+#[test]
+fn validate_and_render_color_syntax_agree() {
+    for value in ["ff0000", "abc", "hsv(0 100% 100%)", "oklch(0.6 0.2 30)"] {
+        let mut project = fixture();
+        project.scenes[0].shots[0].takes[0].panels[0].background = value.into();
+        assert!(
+            validate(&project)
+                .iter()
+                .any(|issue| issue.field.ends_with("background")),
+            "{value} must be rejected by the shared renderer-compatible parser"
+        );
+    }
+}
+
+#[test]
+fn tagged_wire_refuses_ambiguous_source_and_accepts_null_take() {
+    let both = SMALL.replacen(
+        "\"shot\": {\n              \"shot\": \"shot-1\"\n            }",
+        "\"shot\": {\"shot\": \"shot-1\"}, \"cut\": {\"cut\": \"cut-alt\"}",
+        1,
+    );
+    assert!(serde_json::from_str::<Project>(&both).is_err());
+    let null_take = SMALL.replacen(
+        "\"shot\": {\n              \"shot\": \"shot-1\"\n            }",
+        "\"shot\": {\"shot\": \"shot-1\", \"take\": null}",
+        1,
+    );
+    assert!(serde_json::from_str::<Project>(&null_take).is_ok());
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn tagged_wire_schema_matches_reader() {
+    let schema = serde_json::to_value(schemars::schema_for!(storyboard_core::ClipSource)).unwrap();
+    let branches = schema["oneOf"].as_array().expect("tagged union branches");
+    assert_eq!(branches.len(), 2);
+    assert!(branches.iter().all(|branch| branch.get("not").is_some()));
+    let shot = &branches[0]["properties"]["shot"]["properties"]["take"];
+    assert!(
+        shot.to_string().contains("null"),
+        "null take must be in schema: {shot}"
+    );
 }
 
 #[test]
