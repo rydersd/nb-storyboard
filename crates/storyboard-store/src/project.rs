@@ -1,18 +1,20 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::Map;
+use serde_json::{Map, Value};
 use storyboard_core::{
-    Author, Cut, Footprint, Format, Keyframe, Layout, Occurrence, Op, OpError, Position, Project,
-    ReviewStatus, Scene, Source, Sticky, Take, TakeBody, TextFields, Timing, Viewport, apply,
-    footprints, overlaps, validate,
+    Author, Format, Layout, Op, OpError, Project, ValidationIssue, apply, footprint::disjoint,
+    validate,
 };
 use thiserror::Error;
 
-use crate::history::{CommitRecord, read_records, records_since_from};
+use crate::history::{
+    CommitRecord, CommitSummary, append_record, read_records, records_since_from,
+    repair_log_tail_for_dir,
+};
 use crate::lock::ProjectLock;
 use crate::version::version_of;
 
@@ -32,9 +34,7 @@ pub enum StoreError {
     #[error("invalid JSON in {path}: {message}")]
     InvalidJson { path: PathBuf, message: String },
     #[error("invalid project: {0:?}")]
-    Invalid(Vec<storyboard_core::Issue>),
-    #[error("project lock unavailable")]
-    Locked,
+    Invalid(Vec<ValidationIssue>),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -44,25 +44,24 @@ pub enum CommitError {
     EmptyCommit,
     Conflict {
         current_version: String,
-        intervening: Vec<CommitRecord>,
-        overlapping: Vec<Footprint>,
+        reason: String,
+        intervening: Vec<CommitSummary>,
     },
     Op(OpError),
     Store(StoreError),
-    /// The project rename landed, but appending its durable commit record failed.
     LandedWithoutLog {
-        record: CommitRecord,
+        record: Box<CommitRecord>,
         error: StoreError,
     },
 }
-
 impl From<StoreError> for CommitError {
-    fn from(error: StoreError) -> Self {
-        Self::Store(error)
+    fn from(value: StoreError) -> Self {
+        Self::Store(value)
     }
 }
 
 pub fn open(dir: &Path) -> Result<Loaded, StoreError> {
+    repair_log_tail_for_dir(dir)?;
     let (project, bytes) = read_project(dir)?;
     Ok(Loaded {
         project,
@@ -72,28 +71,38 @@ pub fn open(dir: &Path) -> Result<Loaded, StoreError> {
 }
 
 pub fn create(dir: &Path, title: &str, fps: u32, format: Format) -> Result<Loaded, StoreError> {
-    let project = blank_project(title, fps, format);
-    validate(&project).map_err(StoreError::Invalid)?;
-    let bytes = serialize_project(&project)?;
     fs::create_dir_all(dir)?;
-    let _lock = ProjectLock::acquire(dir).map_err(StoreError::from)?;
-    let project_path = project_path(dir);
-    match project_path.symlink_metadata() {
-        Ok(_) => {
-            return Err(StoreError::Io(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("project already exists: {}", project_path.display()),
-            )));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(StoreError::Io(error)),
+    let _lock = ProjectLock::acquire(dir)?;
+    let path = project_path(dir);
+    if path.exists() {
+        return Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "project already exists",
+        )));
     }
     ensure_project_directories(dir)?;
-    let tmp = dir.join("project.json.tmp");
-    remove_stale_tmp(&tmp)?;
-    write_new_file_sync(&tmp, &bytes)?;
-    fs::rename(&tmp, &project_path)?;
-    sync_directory(dir)?;
+    write_gitignore(dir)?;
+    let project = Project {
+        schema: "nb-storyboard/v1".into(),
+        title: title.into(),
+        fps,
+        format,
+        scenes: Vec::new(),
+        cuts: Vec::new(),
+        active_cut: None,
+        stickies: Vec::new(),
+        layout: Layout {
+            positions: BTreeMap::new(),
+            extra: Map::new(),
+        },
+        extra: Map::new(),
+    };
+    let issues = validate(&project);
+    if !issues.is_empty() {
+        return Err(StoreError::Invalid(issues));
+    }
+    let bytes = serialize_project(&project)?;
+    write_atomic(dir, &bytes)?;
     Ok(Loaded {
         project,
         version: version_of(&bytes),
@@ -101,120 +110,163 @@ pub fn create(dir: &Path, title: &str, fps: u32, format: Format) -> Result<Loade
     })
 }
 
-#[allow(clippy::result_large_err)]
 pub fn commit(
     dir: &Path,
     base_version: &str,
     ops: Vec<Op>,
     author: Author,
+    note: Option<String>,
 ) -> Result<CommitRecord, CommitError> {
     if ops.is_empty() {
         return Err(CommitError::EmptyCommit);
     }
-    let project_path = project_path(dir);
-    match project_path.symlink_metadata() {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(CommitError::Store(StoreError::NotAProject(project_path)));
-        }
-        Err(error) => return Err(CommitError::Store(StoreError::Io(error))),
-    }
     let _lock = ProjectLock::acquire(dir).map_err(StoreError::from)?;
-    let (mut project, old_bytes) = read_project(dir).map_err(CommitError::Store)?;
+    repair_log_tail_for_dir(dir).map_err(CommitError::Store)?;
+    let (project, old_bytes) = read_project(dir).map_err(CommitError::Store)?;
     let current_version = version_of(&old_bytes);
-    let mut rebased = false;
-    let mut intervening = Vec::new();
+    let records =
+        synchronize_external_edit(dir, &project, &current_version).map_err(CommitError::Store)?;
 
-    if base_version != current_version {
-        let records = read_records(dir).map_err(CommitError::Store)?;
-        let Some(since) = records_since_from(&records, base_version) else {
+    // Applying before the rebase decision deliberately surfaces a real bad op before a stale-base conflict.
+    let mut candidate = project.clone();
+    let mut inverses = Vec::new();
+    let mut ours = Vec::new();
+    for op in &ops {
+        let applied = apply(&mut candidate, op).map_err(CommitError::Op)?;
+        inverses.splice(0..0, applied.inverse);
+        ours.extend(applied.footprints);
+    }
+    ours.sort();
+    ours.dedup();
+    let stale = base_version != current_version;
+    let intervening = if stale {
+        let Some(records) = records_since_from(&records, base_version) else {
             return Err(CommitError::Conflict {
                 current_version,
-                intervening,
-                overlapping: Vec::new(),
+                reason: "base version is not in local history".into(),
+                intervening: Vec::new(),
             });
         };
-        if !has_unbroken_chain(&since, base_version, &current_version) {
+        if records
+            .last()
+            .is_none_or(|record| record.version != current_version)
+        {
             return Err(CommitError::Conflict {
                 current_version,
-                intervening,
-                overlapping: Vec::new(),
+                reason: "history does not reach the on-disk project".into(),
+                intervening: records.iter().map(CommitSummary::from).collect(),
             });
         }
-        let theirs: Vec<Footprint> = since
+        let theirs: Vec<_> = records
             .iter()
-            .flat_map(|record| record.ops.iter())
-            .flat_map(footprints)
+            .flat_map(|record| record.footprints.iter().cloned())
             .collect();
-        let ours: Vec<Footprint> = ops.iter().flat_map(footprints).collect();
-        if overlaps(&ours, &theirs) {
+        if !disjoint(&ours, &theirs) {
             return Err(CommitError::Conflict {
                 current_version,
-                intervening: since,
-                overlapping: overlapping_footprints(&ours, &theirs),
+                reason: "operation footprints overlap an intervening commit".into(),
+                intervening: records.iter().map(CommitSummary::from).collect(),
             });
         }
-        intervening = since;
-        rebased = true;
-    }
-
-    let mut inverses = Vec::with_capacity(ops.len());
-    for op in &ops {
-        match apply(&mut project, op) {
-            Ok(inverse) => inverses.push(inverse),
-            Err(_) if rebased => {
-                return Err(CommitError::Conflict {
-                    current_version,
-                    intervening,
-                    overlapping: Vec::new(),
-                });
-            }
-            Err(error) => return Err(CommitError::Op(error)),
-        }
-    }
-    inverses.reverse();
-    let bytes = serialize_project(&project).map_err(CommitError::Store)?;
+        records
+    } else {
+        Vec::new()
+    };
+    let bytes = serialize_project(&candidate).map_err(CommitError::Store)?;
+    let summary = note.clone().unwrap_or_else(|| summary_for(&intervening));
     let record = CommitRecord {
         version: version_of(&bytes),
         parent: current_version,
-        at: unix_millis().to_string(),
+        at: now(),
         author,
         ops,
         inverses,
-        rebased,
+        footprints: ours,
+        rebased: stale,
+        note,
+        summary,
+        external: false,
     };
     match persist_commit(dir, &old_bytes, &record, &bytes) {
         Ok(()) => {}
         Err(PersistError::BeforeLanding(error)) => return Err(CommitError::Store(error)),
         Err(PersistError::Landed(error)) => {
-            return Err(CommitError::LandedWithoutLog { record, error });
+            return Err(CommitError::LandedWithoutLog {
+                record: Box::new(record),
+                error,
+            });
         }
     }
     Ok(record)
 }
 
-fn has_unbroken_chain(records: &[CommitRecord], base_version: &str, current_version: &str) -> bool {
-    records
-        .first()
-        .is_some_and(|record| record.parent == base_version)
-        && records
-            .windows(2)
-            .all(|pair| pair[1].parent == pair[0].version)
-        && records
-            .last()
-            .is_some_and(|record| record.version == current_version)
+pub fn undo(
+    dir: &Path,
+    base_version: &str,
+    author: Author,
+    steps: usize,
+) -> Result<CommitRecord, CommitError> {
+    if steps == 0 {
+        return Err(CommitError::EmptyCommit);
+    }
+    repair_log_tail_for_dir(dir).map_err(CommitError::Store)?;
+    let records = read_records(dir).map_err(CommitError::Store)?;
+    let selected: Vec<_> = records
+        .iter()
+        .rev()
+        .filter(|record| !record.external && record.author == author)
+        .take(steps)
+        .collect();
+    if selected.len() != steps {
+        return Err(CommitError::Conflict {
+            current_version: open(dir).map_err(CommitError::Store)?.version,
+            reason: "not enough commits by this author to undo".into(),
+            intervening: Vec::new(),
+        });
+    }
+    let ops = selected
+        .into_iter()
+        .flat_map(|record| record.inverses.clone())
+        .collect();
+    commit(
+        dir,
+        base_version,
+        ops,
+        author,
+        Some(format!("undo {steps} commit(s)")),
+    )
 }
 
-fn overlapping_footprints(ours: &[Footprint], theirs: &[Footprint]) -> Vec<Footprint> {
-    let mut overlapping = Vec::new();
-    for ours_footprint in ours {
-        if overlaps(std::slice::from_ref(ours_footprint), theirs)
-            && !overlapping.contains(ours_footprint)
-        {
-            overlapping.push(ours_footprint.clone());
-        }
+fn synchronize_external_edit(
+    dir: &Path,
+    actual: &Project,
+    current_version: &str,
+) -> Result<Vec<CommitRecord>, StoreError> {
+    let mut records = read_records(dir)?;
+    let Some(last) = records.last() else {
+        return Ok(records);
+    };
+    if last.version == current_version {
+        return Ok(records);
     }
-    overlapping
+    let expected = expected_after_last_record(dir, last).unwrap_or_else(|| actual.clone());
+    let footprints = external_footprints(&expected, actual);
+    let record = CommitRecord {
+        version: current_version.into(),
+        parent: last.version.clone(),
+        at: now(),
+        author: Author::Human,
+        ops: Vec::new(),
+        inverses: Vec::new(),
+        footprints,
+        rebased: false,
+        note: None,
+        summary: "external edit".into(),
+        external: true,
+    };
+    append_record(dir, &record)?;
+    records.push(record);
+    Ok(records)
 }
 
 enum PersistError {
@@ -229,87 +281,50 @@ fn persist_commit(
     new_bytes: &[u8],
 ) -> Result<(), PersistError> {
     ensure_project_directories(dir).map_err(PersistError::BeforeLanding)?;
-    let history_dir = dir.join("history");
-    let archive = history_dir.join(format!("{}-{}.json", unix_millis(), &record.parent[..8]));
-    write_new_file_sync(&archive, old_bytes).map_err(PersistError::BeforeLanding)?;
-    sync_directory(&history_dir).map_err(|error| {
-        remove_created_file(&archive);
-        PersistError::BeforeLanding(error)
-    })?;
-
-    let tmp = dir.join("project.json.tmp");
-    if let Err(error) = remove_stale_tmp(&tmp) {
-        remove_created_file(&archive);
-        return Err(PersistError::BeforeLanding(error));
+    let history = dir.join("history");
+    let archive = history.join(format!("archive-{}.json", record.parent));
+    if !archive.exists() {
+        write_new_file_sync(&archive, old_bytes).map_err(PersistError::BeforeLanding)?;
     }
-    let log_path = history_dir.join("log.jsonl");
-    let mut log = match prepare_log_for_append(&log_path, &history_dir) {
-        Ok(file) => file,
-        Err(error) => {
-            remove_created_file(&archive);
-            return Err(PersistError::BeforeLanding(error));
-        }
-    };
-    let log_bytes = match serialize_record(&log_path, record) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            remove_created_file(&archive);
-            return Err(PersistError::BeforeLanding(error));
-        }
-    };
-    let mut tmp_file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-        Ok(file) => file,
-        Err(error) => {
-            remove_created_file(&archive);
-            return Err(PersistError::BeforeLanding(StoreError::Io(error)));
-        }
-    };
-    if let Err(error) = tmp_file
-        .write_all(new_bytes)
-        .and_then(|()| tmp_file.sync_all())
-    {
-        remove_created_file(&tmp);
-        remove_created_file(&archive);
-        return Err(PersistError::BeforeLanding(StoreError::Io(error)));
-    }
-    drop(tmp_file);
-    if let Err(error) = fs::rename(&tmp, project_path(dir)) {
-        remove_created_file(&tmp);
-        remove_created_file(&archive);
-        return Err(PersistError::BeforeLanding(StoreError::Io(error)));
-    }
-    if let Err(error) = sync_directory(dir) {
-        return Err(PersistError::Landed(error));
-    }
-    if let Err(error) = append_record(&mut log, &log_bytes) {
-        return Err(PersistError::Landed(error));
+    File::open(&history)
+        .and_then(|file| file.sync_all())
+        .map_err(StoreError::Io)
+        .map_err(PersistError::BeforeLanding)?;
+    write_atomic(dir, new_bytes).map_err(PersistError::BeforeLanding)?;
+    append_record(dir, record).map_err(PersistError::Landed)?;
+    let count = read_records(dir).map_err(PersistError::Landed)?.len();
+    if count % 50 == 0 {
+        write_new_file_sync(&history.join(format!("snapshot-{count}.json")), new_bytes)
+            .map_err(PersistError::Landed)?;
     }
     Ok(())
 }
 
-fn serialize_record(path: &Path, record: &CommitRecord) -> Result<Vec<u8>, StoreError> {
-    let mut bytes = serde_json::to_vec(record).map_err(|error| StoreError::InvalidJson {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
-fn append_record(file: &mut File, bytes: &[u8]) -> Result<(), StoreError> {
-    file.write_all(bytes)?;
-    file.sync_all()?;
+fn write_atomic(dir: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let tmp = dir.join("project.json.tmp");
+    match tmp.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            fs::remove_file(&tmp)?
+        }
+        Ok(_) => {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid project temporary file",
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StoreError::Io(error)),
+    }
+    write_new_file_sync(&tmp, bytes)?;
+    fs::rename(&tmp, project_path(dir))?;
+    File::open(dir)?.sync_all()?;
     Ok(())
 }
 
 pub(crate) fn read_project_unvalidated(dir: &Path) -> Result<(Project, Vec<u8>), StoreError> {
     let path = project_path(dir);
-    match path.symlink_metadata() {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(StoreError::NotAProject(path));
-        }
-        Err(error) => return Err(StoreError::Io(error)),
+    if !path.exists() {
+        return Err(StoreError::NotAProject(path));
     }
     reject_symlink(&path)?;
     let bytes = fs::read(&path)?;
@@ -319,235 +334,155 @@ pub(crate) fn read_project_unvalidated(dir: &Path) -> Result<(Project, Vec<u8>),
     })?;
     Ok((project, bytes))
 }
-
 fn read_project(dir: &Path) -> Result<(Project, Vec<u8>), StoreError> {
     let (project, bytes) = read_project_unvalidated(dir)?;
-    validate(&project).map_err(StoreError::Invalid)?;
-    Ok((project, bytes))
+    let issues = validate(&project);
+    if issues.is_empty() {
+        Ok((project, bytes))
+    } else {
+        Err(StoreError::Invalid(issues))
+    }
 }
-
 fn serialize_project(project: &Project) -> Result<Vec<u8>, StoreError> {
-    let mut bytes =
-        serde_json::to_vec_pretty(project).map_err(|error| StoreError::InvalidJson {
+    let mut bytes = project
+        .to_pretty_json()
+        .map_err(|error| StoreError::InvalidJson {
             path: PathBuf::from(PROJECT_FILE),
             message: error.to_string(),
-        })?;
+        })?
+        .into_bytes();
     bytes.push(b'\n');
     Ok(bytes)
 }
-
-fn ensure_project_directories(dir: &Path) -> Result<(), StoreError> {
-    let mut created = false;
-    for name in ["assets", "history", ".cache"] {
-        let path = dir.join(name);
-        match path.symlink_metadata() {
-            Ok(_) => ensure_real_directory(&path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(&path)?;
-                created = true;
-            }
-            Err(error) => return Err(StoreError::Io(error)),
-        }
-    }
-    if created {
-        sync_directory(dir)?;
+fn write_gitignore(dir: &Path) -> Result<(), StoreError> {
+    let path = dir.join(".gitignore");
+    if !path.exists() {
+        write_new_file_sync(&path, b"history/\n.cache/\n.lock\n")?;
     }
     Ok(())
 }
-
+fn ensure_project_directories(dir: &Path) -> Result<(), StoreError> {
+    for name in ["sources", "history", ".cache"] {
+        let path = dir.join(name);
+        if !path.exists() {
+            fs::create_dir(&path)?;
+        } else {
+            ensure_real_directory(&path)?;
+        }
+    }
+    Ok(())
+}
 pub(crate) fn ensure_real_directory(path: &Path) -> Result<(), StoreError> {
     let metadata = path.symlink_metadata()?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(StoreError::Io(io::Error::new(
+        Err(StoreError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("expected real directory: {}", path.display()),
-        )));
+        )))
+    } else {
+        Ok(())
     }
-    Ok(())
 }
-
 pub(crate) fn reject_symlink(path: &Path) -> Result<(), StoreError> {
-    match path.symlink_metadata() {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(StoreError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing symlink: {}", path.display()),
-            )));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(StoreError::Io(error)),
-    }
-    Ok(())
-}
-
-fn write_new_file_sync(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    match file.write_all(bytes).and_then(|()| file.sync_all()) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            drop(file);
-            remove_created_file(path);
-            Err(StoreError::Io(error))
-        }
-    }
-}
-
-fn remove_stale_tmp(path: &Path) -> Result<(), StoreError> {
     match path.symlink_metadata() {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(StoreError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("refusing symlink: {}", path.display()),
         ))),
-        Ok(metadata) if metadata.is_file() => {
-            fs::remove_file(path)?;
-            Ok(())
-        }
-        Ok(_) => Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("expected regular file: {}", path.display()),
-        ))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(StoreError::Io(error)),
+        Ok(_) | Err(_) => Ok(()),
     }
 }
-
-fn remove_created_file(path: &Path) {
-    if matches!(path.symlink_metadata(), Ok(metadata) if metadata.is_file()) {
-        let _ = fs::remove_file(path);
-    }
-}
-
-fn prepare_log_for_append(path: &Path, history_dir: &Path) -> Result<File, StoreError> {
-    reject_symlink(path)?;
-    match path.symlink_metadata() {
-        Ok(_) => {
-            repair_log_tail(path)?;
-            Ok(OpenOptions::new().append(true).open(path)?)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let file = OpenOptions::new()
-                .append(true)
-                .create_new(true)
-                .open(path)?;
-            file.sync_all()?;
-            sync_directory(history_dir)?;
-            Ok(file)
-        }
-        Err(error) => Err(StoreError::Io(error)),
-    }
-}
-
-fn repair_log_tail(path: &Path) -> Result<(), StoreError> {
-    const CHUNK_SIZE: u64 = 8 * 1024;
-
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let length = file.metadata()?.len();
-    if length == 0 {
-        return Ok(());
-    }
-    let mut end = length;
-    let tail_start = loop {
-        let start = end.saturating_sub(CHUNK_SIZE);
-        let mut chunk = vec![0; (end - start) as usize];
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut chunk)?;
-        if let Some(index) = chunk.iter().rposition(|byte| *byte == b'\n') {
-            break start + index as u64 + 1;
-        }
-        if start == 0 {
-            break 0;
-        }
-        end = start;
-    };
-    if tail_start == length {
-        return Ok(());
-    }
-    let mut tail = Vec::with_capacity((length - tail_start) as usize);
-    file.seek(SeekFrom::Start(tail_start))?;
-    file.read_to_end(&mut tail)?;
-    if serde_json::from_slice::<CommitRecord>(&tail).is_ok() {
-        file.seek(SeekFrom::End(0))?;
-        file.write_all(b"\n")?;
-    } else {
-        file.set_len(tail_start)?;
-    }
+fn write_new_file_sync(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
 }
-
-fn sync_directory(dir: &Path) -> Result<(), StoreError> {
-    File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
 fn project_path(dir: &Path) -> PathBuf {
     dir.join(PROJECT_FILE)
 }
-
-fn unix_millis() -> u128 {
+fn now() -> String {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+        .to_string()
+}
+fn summary_for(intervening: &[CommitRecord]) -> String {
+    if intervening.is_empty() {
+        "project update".into()
+    } else {
+        "rebased project update".into()
+    }
 }
 
-fn blank_project(title: &str, fps: u32, format: Format) -> Project {
-    let scene_id = "scene-1".to_owned();
-    let take_id = "take-1".to_owned();
-    let cut_id = "cut-1".to_owned();
-    Project {
-        schema: storyboard_core::SCHEMA.into(),
-        title: title.into(),
-        fps,
-        format,
-        scenes: vec![Scene {
-            id: scene_id.clone(),
-            title: "Scene 1".into(),
-            takes: vec![Take {
-                id: take_id.clone(),
-                name: "Take 1".into(),
-                body: TakeBody {
-                    duration: 1.0,
-                    text: TextFields::default(),
-                    keyframes: vec![Keyframe {
-                        id: "keyframe-1".into(),
-                        time: 0.0,
-                        title: "Frame 1".into(),
-                        direction: String::new(),
-                        background: "#000000".into(),
-                        layers: Vec::new(),
-                        strokes: Vec::new(),
-                        review_status: ReviewStatus::Unreviewed,
-                        extra: Map::new(),
-                    }],
-                    extra: Map::new(),
-                },
-            }],
-            extra: Map::new(),
-        }],
-        cuts: vec![Cut {
-            id: cut_id.clone(),
-            name: "Main".into(),
-            items: vec![Occurrence {
-                id: "occurrence-1".into(),
-                source: Source::Scene { scene_id, take_id },
-                in_frame: 0,
-                out_frame: None,
-                timing: Timing::Ripple,
-                slot_frames: u64::from(fps),
-            }],
-        }],
-        root_cut: cut_id,
-        stickies: Vec::<Sticky>::new(),
-        layout: Layout {
-            positions: BTreeMap::<String, Position>::new(),
-            viewport: Viewport {
-                x: 0.0,
-                y: 0.0,
-                zoom: 1.0,
-            },
-        },
-        extra: Map::new(),
+fn expected_after_last_record(dir: &Path, record: &CommitRecord) -> Option<Project> {
+    let bytes = fs::read(
+        dir.join("history")
+            .join(format!("archive-{}.json", record.parent)),
+    )
+    .ok()?;
+    let mut project: Project = serde_json::from_slice(&bytes).ok()?;
+    for op in &record.ops {
+        apply(&mut project, op).ok()?;
     }
+    Some(project)
+}
+
+fn external_footprints(expected: &Project, actual: &Project) -> Vec<String> {
+    let before = serde_json::to_value(expected).unwrap_or(Value::Null);
+    let after = serde_json::to_value(actual).unwrap_or(Value::Null);
+    let (Value::Object(before), Value::Object(after)) = (before, after) else {
+        return vec!["project".into()];
+    };
+    let mut footprints = Vec::new();
+    for key in before.keys().chain(after.keys()) {
+        if before.get(key) == after.get(key) {
+            continue;
+        }
+        match key.as_str() {
+            "scenes" => footprints.extend(changed_ids(before.get(key), after.get(key), "scene")),
+            "cuts" => footprints.extend(changed_ids(before.get(key), after.get(key), "cut")),
+            "stickies" => footprints.extend(changed_ids(before.get(key), after.get(key), "sticky")),
+            "layout" => footprints.push("layout".into()),
+            field => footprints.push(format!("project/{field}")),
+        }
+    }
+    footprints.sort();
+    footprints.dedup();
+    if footprints.is_empty() {
+        vec!["project".into()]
+    } else {
+        footprints
+    }
+}
+
+fn changed_ids(before: Option<&Value>, after: Option<&Value>, kind: &str) -> Vec<String> {
+    let mut values = std::collections::BTreeMap::new();
+    for value in [before, after]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+    {
+        if let Some(id) = value.get("id").and_then(Value::as_str) {
+            values.entry(id.to_owned()).or_insert((None, None));
+        }
+    }
+    for (side, value) in [(0, before), (1, after)] {
+        for item in value.and_then(Value::as_array).into_iter().flatten() {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                let pair = values.entry(id.to_owned()).or_insert((None, None));
+                if side == 0 {
+                    pair.0 = Some(item);
+                } else {
+                    pair.1 = Some(item);
+                }
+            }
+        }
+    }
+    values
+        .into_iter()
+        .filter_map(|(id, pair)| (pair.0 != pair.1).then_some(format!("{kind}/{id}")))
+        .collect()
 }

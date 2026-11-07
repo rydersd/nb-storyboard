@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use serde_json::Map;
@@ -63,9 +64,15 @@ fn commit_writes_gitignore_log_note_summary_and_archive() {
         "history/\n.cache/\n.lock\n"
     );
     assert!(directory.path().join("history/log.jsonl").is_file());
-    assert!(fs::read_dir(directory.path().join("history"))
-        .expect("history")
-        .any(|entry| entry.expect("entry").path().extension().is_some_and(|ext| ext == "json")));
+    assert!(
+        fs::read_dir(directory.path().join("history"))
+            .expect("history")
+            .any(|entry| entry
+                .expect("entry")
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "json"))
+    );
 }
 
 #[test]
@@ -89,6 +96,15 @@ fn commit_validates_before_stale_conflict() {
 }
 
 #[test]
+fn commit_replaces_a_stale_regular_temporary_file() {
+    let directory = project();
+    let base = open(directory.path()).expect("open").version;
+    fs::write(directory.path().join("project.json.tmp"), b"stale").expect("stale tmp");
+    commit_one(directory.path(), &base, add_scene("scene-1"));
+    assert!(!directory.path().join("project.json.tmp").exists());
+}
+
+#[test]
 fn commit_conflict_has_reason_and_compact_intervening_summaries() {
     let directory = project();
     let base = open(directory.path()).expect("open").version;
@@ -99,7 +115,10 @@ fn commit_conflict_has_reason_and_compact_intervening_summaries() {
         &stale,
         Op::UpdateScene {
             scene: "scene-1".into(),
-            patch: serde_json::json!({"title": "one"}).as_object().unwrap().clone(),
+            patch: serde_json::json!({"title": "one"})
+                .as_object()
+                .unwrap()
+                .clone(),
         },
     );
     let result = commit(
@@ -107,13 +126,20 @@ fn commit_conflict_has_reason_and_compact_intervening_summaries() {
         &stale,
         vec![Op::UpdateScene {
             scene: "scene-1".into(),
-            patch: serde_json::json!({"title": "two"}).as_object().unwrap().clone(),
+            patch: serde_json::json!({"title": "two"})
+                .as_object()
+                .unwrap()
+                .clone(),
         }],
         Author::Human,
         None,
     );
     match result {
-        Err(CommitError::Conflict { reason, intervening, .. }) => {
+        Err(CommitError::Conflict {
+            reason,
+            intervening,
+            ..
+        }) => {
             assert!(!reason.is_empty());
             assert_eq!(intervening.len(), 1);
             assert!(!intervening[0].summary.is_empty());
@@ -149,13 +175,19 @@ fn history_logs_external_edit_and_later_disjoint_commit_rebases() {
     let bytes = format!("{}\n", edited.to_pretty_json().expect("serialize")).into_bytes();
     fs::write(directory.path().join("project.json"), &bytes).expect("hand edit");
     let hand_version = storyboard_store::version_of(&bytes);
-    commit_one(directory.path(), &hand_version, add_shot("scene-1", "shot-1"));
+    commit_one(
+        directory.path(),
+        &hand_version,
+        add_shot("scene-1", "shot-1"),
+    );
     let rebased = commit_one(directory.path(), &scene.version, add_scene("scene-2"));
     assert!(rebased.rebased);
-    assert!(history(directory.path(), 10)
-        .expect("history")
-        .iter()
-        .any(|record| record.external));
+    assert!(
+        history(directory.path(), 10)
+            .expect("history")
+            .iter()
+            .any(|record| record.external)
+    );
 }
 
 #[test]
@@ -165,7 +197,28 @@ fn history_undo_commits_latest_author_inverse_through_commit() {
     let landed = commit_one(directory.path(), &base, add_scene("scene-1"));
     let undone = undo(directory.path(), &landed.version, Author::Human, 1).expect("undo");
     assert!(undone.summary.contains("undo"));
-    assert!(open(directory.path()).expect("open").project.scenes.is_empty());
+    assert!(
+        open(directory.path())
+            .expect("open")
+            .project
+            .scenes
+            .is_empty()
+    );
+}
+
+#[test]
+fn history_writes_an_interval_snapshot() {
+    let directory = project();
+    let mut base = open(directory.path()).expect("open").version;
+    for number in 1..=50 {
+        let record = commit_one(
+            directory.path(),
+            &base,
+            add_scene(&format!("scene-{number}")),
+        );
+        base = record.version;
+    }
+    assert!(directory.path().join("history/snapshot-50.json").is_file());
 }
 
 #[test]
@@ -173,17 +226,23 @@ fn sources_scan_tracks_relative_image_dimensions_and_refs() {
     let directory = project();
     let base = open(directory.path()).expect("open").version;
     let scene = commit_one(directory.path(), &base, add_scene("scene-1"));
-    let shot = commit_one(directory.path(), &scene.version, add_shot("scene-1", "shot-1"));
+    let shot = commit_one(
+        directory.path(),
+        &scene.version,
+        add_shot("scene-1", "shot-1"),
+    );
     let png = [
-        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
-        1, 8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 8, 215, 99, 248, 15, 4,
-        0, 9, 251, 3, 253, 160, 146, 95, 202, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4,
+        0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 8, 215, 99, 248, 15, 4, 0, 9, 251, 3,
+        253, 160, 146, 95, 202, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     ];
     let path = directory.path().join("sources/stills/one.png");
     fs::create_dir_all(path.parent().expect("parent")).expect("sources dir");
     fs::write(&path, png).expect("image");
     let mut project = open(directory.path()).expect("open").project;
-    project.scenes[0].shots[0].refs.push("sources/stills/one.png".into());
+    project.scenes[0].shots[0]
+        .refs
+        .push("sources/stills/one.png".into());
     fs::write(
         directory.path().join("project.json"),
         format!("{}\n", project.to_pretty_json().expect("serialize")),
@@ -193,7 +252,13 @@ fn sources_scan_tracks_relative_image_dimensions_and_refs() {
     let sources = scan_sources(directory.path()).expect("scan");
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].path, "sources/stills/one.png");
-    assert_eq!(sources[0].dimensions.as_ref().map(|size| (size.width, size.height)), Some((1, 1)));
+    assert_eq!(
+        sources[0]
+            .dimensions
+            .as_ref()
+            .map(|size| (size.width, size.height)),
+        Some((1, 1))
+    );
     assert_eq!(sources[0].uses.len(), 1);
     assert!(directory.path().join(".cache/sources.json").is_file());
     assert_eq!(shot.parent, scene.version);
@@ -204,10 +269,17 @@ fn sources_import_stays_inside_sources_and_never_overwrites() {
     let directory = project();
     let input = tempfile::NamedTempFile::new().expect("input");
     fs::write(input.path(), b"reference").expect("input bytes");
-    let imported = import_source(directory.path(), input.path(), Path::new("sources/references/a.txt"))
-        .expect("import");
+    let imported = import_source(
+        directory.path(),
+        input.path(),
+        Path::new("sources/references/a.txt"),
+    )
+    .expect("import");
     assert_eq!(imported, Path::new("sources/references/a.txt"));
-    assert_eq!(fs::read(directory.path().join(&imported)).expect("imported bytes"), b"reference");
+    assert_eq!(
+        fs::read(directory.path().join(&imported)).expect("imported bytes"),
+        b"reference"
+    );
     assert!(import_source(directory.path(), input.path(), &imported).is_err());
     assert!(import_source(directory.path(), input.path(), Path::new("../outside.txt")).is_err());
 }
@@ -217,9 +289,15 @@ fn sources_check_reports_gone_refs_by_name() {
     let directory = project();
     let base = open(directory.path()).expect("open").version;
     let scene = commit_one(directory.path(), &base, add_scene("scene-1"));
-    let shot = commit_one(directory.path(), &scene.version, add_shot("scene-1", "shot-1"));
+    let shot = commit_one(
+        directory.path(),
+        &scene.version,
+        add_shot("scene-1", "shot-1"),
+    );
     let mut document = open(directory.path()).expect("open").project;
-    document.scenes[0].shots[0].refs.push("sources/gone.png".into());
+    document.scenes[0].shots[0]
+        .refs
+        .push("sources/gone.png".into());
     assert_eq!(shot.parent, scene.version);
     let missing = check_refs(directory.path(), &document).expect("check refs");
     assert_eq!(missing[0].path, "sources/gone.png");
@@ -243,5 +321,8 @@ fn workspace_index_is_relative_and_warm_cache_survives_folder_rename() {
     assert!(project_dir.join(".cache/index.json").is_file());
     fs::rename(&project_dir, workspace_dir.path().join("renamed")).expect("rename");
     let renamed = open_workspace(workspace_dir.path()).expect("workspace");
-    assert_eq!(index(&renamed).expect("warm index")[0].path, std::path::PathBuf::from("renamed"));
+    assert_eq!(
+        index(&renamed).expect("warm index")[0].path,
+        std::path::PathBuf::from("renamed")
+    );
 }

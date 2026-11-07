@@ -1166,6 +1166,7 @@ dependencies = [
 name = "storyboard-store"
 version = "0.1.0"
 dependencies = [
+ "image",
  "notify",
  "serde",
  "serde_json",
