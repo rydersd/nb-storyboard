@@ -54,19 +54,27 @@ fn describe_project_and_sequence_are_readable() {
 
 #[test]
 fn render_empty_panel_is_visible() {
-    let project = fixture();
+    let mut project = fixture();
+    let panel = panel(&mut project, 0);
+    panel.layers.clear();
+    panel.strokes.clear();
+    panel.background = "#123456".into();
     let rendered = render_panel(
         &project,
         Path::new("."),
         "shot-1",
-        "take-2",
-        "panel-2",
+        "take-1",
+        "panel-1",
         240,
         RenderMode::Stage,
     )
     .unwrap();
     let pixels = rgba(&rendered);
-    assert!(pixels.pixels().any(|pixel| pixel.0[..3] != [0, 0, 0]));
+    assert_ne!(
+        pixels.get_pixel(120, 75).0[..3],
+        [18, 52, 86],
+        "the placeholder must paint over an otherwise uniform panel"
+    );
 }
 
 #[test]
@@ -659,4 +667,142 @@ fn render_extremes_allowed_by_validation_terminate_without_panicking() {
         "validated limits render with warnings: {result:?}"
     );
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn render_huge_svg_raster_work_is_clipped_to_the_canvas() {
+    let root = tempfile::tempdir().expect("temporary project root");
+    fs::create_dir(root.path().join("sources")).expect("sources directory");
+    fs::write(
+        root.path().join("sources/large.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>"#,
+    )
+    .expect("SVG source");
+    let mut project = fixture();
+    panel(&mut project, 0).layers = vec![Layer {
+        id: "large-svg".into(),
+        layer_type: "image".into(),
+        x: -998_560.0,
+        y: -999_100.0,
+        width: 1_000_000.0,
+        height: 1_000_000.0,
+        opacity: 1.0,
+        hidden: false,
+        label: String::new(),
+        src: Some("sources/large.svg".into()),
+        fit: Some("fill".into()),
+        crop: None,
+        text: None,
+        font_size: None,
+        weight: None,
+        align: None,
+        color: None,
+        fill: None,
+        extra: Default::default(),
+    }];
+
+    let rendered = render_panel(
+        &project,
+        root.path(),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        320,
+        RenderMode::Stage,
+    )
+    .expect("huge clipped SVG renders");
+    assert_eq!(
+        storyboard_core::render::last_image_raster_target_size(),
+        Some((320, 200)),
+        "SVG raster work must be limited to its visible canvas intersection"
+    );
+    assert!(rendered
+        .warnings
+        .iter()
+        .any(|warning| warning.message.contains("clipped to the canvas")));
+}
+
+#[test]
+fn render_scattered_stroke_points_is_bounded() {
+    let mut project = fixture();
+    project.format.width = 8192;
+    project.format.height = 8192;
+    let panel = panel(&mut project, 0);
+    panel.layers.clear();
+    panel.strokes = vec![Stroke {
+        color: "white".into(),
+        width: 3.0,
+        points: (0_usize..100_000)
+            .map(|point| {
+                [
+                    (point.wrapping_mul(977) % 8192) as f64,
+                    (point.wrapping_mul(619) % 8192) as f64,
+                ]
+            })
+            .collect(),
+        extra: Default::default(),
+    }];
+
+    let started = Instant::now();
+    let rendered = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        8192,
+        RenderMode::Stage,
+    )
+    .expect("dense stroke renders");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(rendered
+        .warnings
+        .iter()
+        .any(|warning| warning.message.contains("stroke points were simplified")));
+}
+
+#[test]
+fn render_large_text_is_not_hard_capped_below_canvas_height() {
+    let mut project = fixture();
+    project.format.width = 3840;
+    project.format.height = 2160;
+    panel(&mut project, 0).layers = vec![Layer {
+        id: "large-text".into(),
+        layer_type: "text".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 3840.0,
+        height: 2160.0,
+        opacity: 1.0,
+        hidden: false,
+        label: String::new(),
+        src: None,
+        fit: None,
+        crop: None,
+        text: Some("Large".into()),
+        font_size: Some(512.0),
+        weight: Some("regular".into()),
+        align: Some("left".into()),
+        color: Some("white".into()),
+        fill: None,
+        extra: Default::default(),
+    }];
+
+    let rendered = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        3840,
+        RenderMode::Stage,
+    )
+    .expect("large text renders");
+    assert!(
+        !rendered
+            .warnings
+            .iter()
+            .any(|warning| warning.field.ends_with("font_size")),
+        "a normal 4K font size must not be clamped to 128px"
+    );
 }
