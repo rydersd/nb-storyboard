@@ -1,10 +1,10 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use storyboard_core::Project;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::project::{StoreError, ensure_real_directory, read_project_unvalidated, reject_symlink};
 
@@ -60,26 +60,32 @@ pub fn scan_sources(dir: &Path) -> Result<Vec<SourceEntry>, StoreError> {
 pub fn import_source(dir: &Path, source: &Path, destination: &Path) -> Result<PathBuf, StoreError> {
     let relative = checked_source_path(destination)?;
     let target = dir.join(&relative);
-    if target.exists() {
-        return Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "source destination already exists",
-        )));
-    }
     let parent = target.parent().ok_or_else(|| {
         StoreError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             "source destination has no parent",
         ))
     })?;
-    fs::create_dir_all(parent)?;
-    if !source.is_file() {
+    ensure_destination_parent(dir, parent)?;
+    let source_metadata = source.symlink_metadata()?;
+    if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
         return Err(StoreError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             "source must be a regular file",
         )));
     }
-    fs::copy(source, &target)?;
+    let mut input = fs::File::open(source)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)?;
+    if let Err(error) = io::copy(&mut input, &mut output) {
+        drop(output);
+        let _ = fs::remove_file(&target);
+        return Err(StoreError::Io(error));
+    }
+    output.sync_all()?;
+    fs::File::open(parent)?.sync_all()?;
     Ok(relative)
 }
 
@@ -133,8 +139,8 @@ fn scan_dir(
             modified: metadata
                 .modified()
                 .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map_or_else(|| "0".into(), |duration| duration.as_millis().to_string()),
+                .and_then(format_system_time)
+                .unwrap_or_else(|| "1970-01-01T00:00:00Z".into()),
             dimensions,
             uses: uses_for(project, &relative),
         });
@@ -149,13 +155,18 @@ fn check_target_refs(
     missing: &mut Vec<MissingRef>,
 ) -> Result<(), StoreError> {
     for reference in refs {
-        let relative = checked_source_path(Path::new(reference)).map_err(|_| {
-            StoreError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid ref path",
-            ))
-        })?;
-        if !dir.join(&relative).is_file() {
+        let Ok(relative) = checked_source_path(Path::new(reference)) else {
+            missing.push(MissingRef {
+                path: reference.clone(),
+                target: target.clone(),
+            });
+            continue;
+        };
+        let path = dir.join(&relative);
+        let present = path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
+        if !present {
             missing.push(MissingRef {
                 path: reference.clone(),
                 target: target.clone(),
@@ -249,6 +260,46 @@ fn checked_source_path(value: &Path) -> Result<PathBuf, StoreError> {
         )));
     }
     Ok(value.to_path_buf())
+}
+
+fn ensure_destination_parent(dir: &Path, parent: &Path) -> Result<(), StoreError> {
+    let sources = dir.join("sources");
+    ensure_real_directory(&sources)?;
+    let relative = parent.strip_prefix(&sources).map_err(|_| {
+        StoreError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source destination escaped sources/",
+        ))
+    })?;
+    let mut current = sources;
+    for component in relative.components() {
+        let Component::Normal(component) = component else {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid source destination component",
+            )));
+        };
+        current.push(component);
+        match current.symlink_metadata() {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(StoreError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "source destination component is not a real directory: {}",
+                        current.display()
+                    ),
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&current)?,
+            Err(error) => return Err(StoreError::Io(error)),
+        }
+    }
+    Ok(())
+}
+
+fn format_system_time(value: std::time::SystemTime) -> Option<String> {
+    OffsetDateTime::from(value).format(&Rfc3339).ok()
 }
 fn relative_to_string(path: &Path) -> Result<String, StoreError> {
     let text = path.to_str().ok_or_else(|| {

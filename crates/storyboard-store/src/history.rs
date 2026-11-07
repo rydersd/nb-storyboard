@@ -22,6 +22,8 @@ pub struct CommitRecord {
     pub summary: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoes: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,7 +50,6 @@ impl From<&CommitRecord> for CommitSummary {
 }
 
 pub fn history(dir: &Path, limit: usize) -> Result<Vec<CommitRecord>, StoreError> {
-    repair_log_tail_for_dir(dir)?;
     let mut records = read_records(dir)?;
     records.reverse();
     records.truncate(limit);
@@ -56,7 +57,6 @@ pub fn history(dir: &Path, limit: usize) -> Result<Vec<CommitRecord>, StoreError
 }
 
 pub fn records_since(dir: &Path, version: &str) -> Result<Option<Vec<CommitRecord>>, StoreError> {
-    repair_log_tail_for_dir(dir)?;
     Ok(records_since_from(&read_records(dir)?, version))
 }
 
@@ -96,9 +96,11 @@ pub(crate) fn read_records(dir: &Path) -> Result<Vec<CommitRecord>, StoreError> 
         if line.is_empty() {
             continue;
         }
+        if index + 1 == lines.len() && !bytes.ends_with(b"\n") {
+            break;
+        }
         match serde_json::from_slice(line) {
             Ok(record) => records.push(record),
-            Err(_) if index + 1 == lines.len() && !bytes.ends_with(b"\n") => break,
             Err(error) => {
                 return Err(StoreError::InvalidJson {
                     path: path.clone(),
@@ -115,13 +117,13 @@ pub(crate) fn append_record(dir: &Path, record: &CommitRecord) -> Result<(), Sto
     ensure_real_directory(&history_dir)?;
     let path = history_dir.join("log.jsonl");
     reject_symlink(&path)?;
-    repair_log_tail(&path)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    serde_json::to_writer(&mut file, record).map_err(|error| StoreError::InvalidJson {
+    let mut bytes = serde_json::to_vec(record).map_err(|error| StoreError::InvalidJson {
         path: path.clone(),
         message: error.to_string(),
     })?;
-    file.write_all(b"\n")?;
+    bytes.push(b'\n');
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(&bytes)?;
     file.sync_all()?;
     Ok(())
 }

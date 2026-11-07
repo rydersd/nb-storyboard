@@ -149,7 +149,7 @@ fn commit_conflict_has_reason_and_compact_intervening_summaries() {
 }
 
 #[test]
-fn history_repairs_a_torn_log_tail_on_open() {
+fn history_repairs_a_torn_log_tail_under_the_next_write_lock() {
     let directory = project();
     let base = open(directory.path()).expect("open").version;
     commit_one(directory.path(), &base, add_scene("scene-1"));
@@ -160,8 +160,11 @@ fn history_repairs_a_torn_log_tail_on_open() {
         .expect("open log")
         .write_all(b"{\"torn\"")
         .expect("torn tail");
-    open(directory.path()).expect("open repairs tail");
+    let current = open(directory.path()).expect("open skips tail").version;
     assert_eq!(history(directory.path(), 10).expect("history").len(), 1);
+    assert!(!fs::read(&log).expect("torn log").ends_with(b"\n"));
+    commit_one(directory.path(), &current, add_scene("scene-2"));
+    assert_eq!(history(directory.path(), 10).expect("history").len(), 2);
     assert!(fs::read(&log).expect("log").ends_with(b"\n"));
 }
 

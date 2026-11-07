@@ -19,6 +19,7 @@ notify.workspace = true
 image.workspace = true
 storyboard-core = { path = "../storyboard-core" }
 thiserror.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

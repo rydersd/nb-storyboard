@@ -351,8 +351,7 @@ fn history_undo_skips_undo_records_and_records_undone_version() {
         fs::read(directory.path().join("history/log.jsonl"))
             .expect("log")
             .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .last()
+            .rfind(|line| !line.is_empty())
             .expect("last line"),
     )
     .expect("record json");
@@ -468,11 +467,89 @@ fn workspace_thumbnail_is_real_relative_cached_and_content_keyed() {
     let first_bytes = fs::read(project_dir.join(&first_path)).expect("thumbnail bytes");
     assert_eq!(&first_bytes[..8], b"\x89PNG\r\n\x1a\n");
 
-    commit_one(&project_dir, &panel_commit.version, add_scene("unrelated"));
+    let unrelated = commit_one(&project_dir, &panel_commit.version, add_scene("unrelated"));
     let second = index(&open_workspace(workspace_dir.path()).expect("workspace"))
         .expect("index")
         .remove(0);
     assert_eq!(second.thumbnail.as_ref(), Some(&first_path));
+
+    let loaded = open(&project_dir).expect("open");
+    let take = loaded.project.scenes[0].shots[0].takes[0].id.clone();
+    let panel = loaded.project.scenes[0].shots[0].takes[0].panels[0]
+        .id
+        .clone();
+    commit(
+        &project_dir,
+        &unrelated.version,
+        vec![Op::UpdateLayer {
+            shot: "shot-1".into(),
+            take,
+            panel,
+            layer: "layer-1".into(),
+            patch: Map::from_iter([("fill".into(), json!("#993366"))]),
+        }],
+        human(),
+        None,
+    )
+    .expect("change panel content");
+    let third = index(&open_workspace(workspace_dir.path()).expect("workspace"))
+        .expect("index")
+        .remove(0);
+    assert_ne!(third.thumbnail.as_ref(), Some(&first_path));
+    assert!(!project_dir.join(&first_path).exists());
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn render_cache_key_tracks_source_size_and_modified_time() {
+    let workspace_dir = tempfile::tempdir().expect("workspace");
+    let project_dir = workspace_dir.path().join("one");
+    create(&project_dir, "One", 24, format()).expect("create");
+    let shot = seed_shot(&project_dir, "shot-1");
+    let png = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4,
+        0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 8, 215, 99, 248, 15, 4, 0, 9, 251, 3,
+        253, 160, 146, 95, 202, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let source = project_dir.join("sources/image.png");
+    fs::write(&source, png).expect("source");
+    let loaded = open(&project_dir).expect("open");
+    let take = loaded.project.scenes[0].shots[0].takes[0].id.clone();
+    let panel = loaded.project.scenes[0].shots[0].takes[0].panels[0]
+        .id
+        .clone();
+    commit(
+        &project_dir,
+        &shot.version,
+        vec![Op::AddLayer {
+            shot: "shot-1".into(),
+            take,
+            panel,
+            id: Some("image-layer".into()),
+            layer_type: "image".into(),
+            fields: Map::from_iter([("src".into(), json!("sources/image.png"))]),
+            index: None,
+        }],
+        human(),
+        None,
+    )
+    .expect("image layer");
+    let workspace = open_workspace(workspace_dir.path()).expect("workspace");
+    let first = index(&workspace).expect("index")[0]
+        .thumbnail
+        .clone()
+        .expect("thumbnail");
+
+    let mut changed = png.to_vec();
+    changed.extend_from_slice(b"different-size");
+    fs::write(&source, changed).expect("changed source");
+    let second = index(&workspace).expect("reindex")[0]
+        .thumbnail
+        .clone()
+        .expect("thumbnail");
+    assert_ne!(second, first);
+    assert!(!project_dir.join(first).exists());
+    assert!(project_dir.join(second).is_file());
 }
 
 #[cfg(not(feature = "render"))]
