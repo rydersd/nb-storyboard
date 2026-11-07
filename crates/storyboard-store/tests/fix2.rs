@@ -80,6 +80,18 @@ fn write_project(dir: &Path, project: &storyboard_core::Project) -> Vec<u8> {
 }
 
 #[test]
+fn whole_project_footprint_overlaps_every_operation_namespace() {
+    assert!(!storyboard_core::footprint::disjoint(
+        &["project".into()],
+        &["shot/shot-1/field/title".into()],
+    ));
+    assert!(!storyboard_core::footprint::disjoint(
+        &["scene/scene-1".into()],
+        &["project".into()],
+    ));
+}
+
+#[test]
 fn external_edit_after_conflict_keeps_a_current_baseline_and_conflicts() {
     let directory = project();
     let seeded = seed_shot(directory.path());
