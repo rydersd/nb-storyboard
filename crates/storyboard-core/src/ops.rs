@@ -633,7 +633,10 @@ fn touch_clip_source(effect: &mut Effect, source: &ClipSource) {
                 effect.touch(format!("shot/{}/take/{take}", source.shot));
             }
         }
-        ClipSource::Cut(source) => effect.touch(format!("cut/{}", source.cut)),
+        ClipSource::Cut(source) => {
+            effect.touch(format!("cut/{}", source.cut));
+            effect.touch("cuts/graph");
+        }
     }
 }
 
