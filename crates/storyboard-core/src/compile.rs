@@ -174,6 +174,8 @@ pub fn compile_cut(project: &Project, cut: &str) -> Result<Compiled, CompileErro
     Ok(context.finish(sequence))
 }
 
+const MAX_TAKES_PER_SHOT: usize = 100;
+
 pub(crate) fn check_count_limits(project: &Project) -> Result<(), CompileError> {
     if project.cuts.len() > MAX_CUTS {
         return Err(count_limit("cuts", MAX_CUTS));
@@ -197,6 +199,16 @@ pub(crate) fn check_count_limits(project: &Project) -> Result<(), CompileError> 
     }
     if project.scenes.len() > MAX_SCENES {
         return Err(count_limit("scenes", MAX_SCENES));
+    }
+    for (scene_index, scene) in project.scenes.iter().enumerate() {
+        for (shot_index, shot) in scene.shots.iter().enumerate() {
+            if shot.takes.len() > MAX_TAKES_PER_SHOT {
+                return Err(count_limit(
+                    format!("scenes[{scene_index}].shots[{shot_index}].takes"),
+                    MAX_TAKES_PER_SHOT,
+                ));
+            }
+        }
     }
     Ok(())
 }
