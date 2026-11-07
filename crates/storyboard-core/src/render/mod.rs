@@ -1267,13 +1267,15 @@ impl TextRenderer {
             TextColor::rgba(color[0], color[1], color[2], color[3]),
             |gx, gy, gw, gh, glyph| {
                 let [red, green, blue, alpha] = glyph.as_rgba();
-                for row in 0..i64::from(gh) {
-                    for column in 0..i64::from(gw) {
-                        let px = x.floor() as i64 + i64::from(gx) + column;
-                        let py = y.floor() as i64 + i64::from(gy) + row;
-                        if px < 0 || py < 0 || px >= canvas_width || py >= canvas_height {
-                            continue;
-                        }
+                let left = (x.floor() as i64 + i64::from(gx)).max(0);
+                let top = (y.floor() as i64 + i64::from(gy)).max(0);
+                let right = (x.floor() as i64 + i64::from(gx) + i64::from(gw)).min(canvas_width);
+                let bottom = (y.floor() as i64 + i64::from(gy) + i64::from(gh)).min(canvas_height);
+                if left >= right || top >= bottom {
+                    return;
+                }
+                for py in top..bottom {
+                    for px in left..right {
                         let index = ((py * canvas_width + px) * 4) as usize;
                         let Some(pixel) = pixels.get_mut(index..index + 4) else {
                             continue;
