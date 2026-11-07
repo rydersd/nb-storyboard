@@ -344,6 +344,50 @@ fn validate_compile_limits(project: &Project, issues: &mut Vec<ValidationIssue>)
             compile_cut(project, &cut.id),
         );
     }
+
+    // Reference issues are reported above, but must not conceal independent sequence limits.
+    // Recompile a reference-safe projection so later clips are still considered.
+    let reference_safe = without_invalid_clip_references(project);
+    if reference_safe != *project {
+        compile_limit_issue(issues, "story", compile_story(&reference_safe));
+        for (index, cut) in reference_safe.cuts.iter().enumerate() {
+            compile_limit_issue(
+                issues,
+                &format!("cuts[{index}]"),
+                compile_cut(&reference_safe, &cut.id),
+            );
+        }
+    }
+}
+
+fn without_invalid_clip_references(project: &Project) -> Project {
+    let mut projected = project.clone();
+    let shots: HashSet<_> = project
+        .scenes
+        .iter()
+        .flat_map(|scene| &scene.shots)
+        .map(|shot| shot.id.as_str())
+        .collect();
+    let cuts: HashSet<_> = project.cuts.iter().map(|cut| cut.id.as_str()).collect();
+    for cut in &mut projected.cuts {
+        cut.clips.retain(|clip| match &clip.source {
+            ClipSource::Shot(source) => {
+                shots.contains(source.shot.as_str())
+                    && source.take.as_ref().is_none_or(|take| {
+                        project
+                            .scenes
+                            .iter()
+                            .flat_map(|scene| &scene.shots)
+                            .find(|shot| shot.id == source.shot)
+                            .is_some_and(|shot| {
+                                shot.takes.iter().any(|candidate| candidate.id == *take)
+                            })
+                    })
+            }
+            ClipSource::Cut(source) => cuts.contains(source.cut.as_str()),
+        });
+    }
+    projected
 }
 
 fn compile_limit_issue(
@@ -351,7 +395,11 @@ fn compile_limit_issue(
     field: &str,
     result: Result<crate::Compiled, CompileError>,
 ) {
-    if let Err(error @ (CompileError::Limit { .. } | CompileError::InvalidDuration { .. })) = result
+    if let Err(
+        error @ (CompileError::Limit { .. }
+        | CompileError::InvalidDuration { .. }
+        | CompileError::Cycle { .. }),
+    ) = result
     {
         issues.push(ValidationIssue::new(
             format!("{field}.compile"),

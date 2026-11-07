@@ -1,14 +1,9 @@
-use std::collections::BTreeMap;
-use std::io::{self, Write};
-
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-use serde_json::ser::Formatter;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 pub type ExtraFields = Map<String, Value>;
-
-const COMPACT_STROKE_POINTS: &str = "__nb_storyboard_compact_stroke_points__";
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -46,217 +41,124 @@ impl Project {
     /// Produces the canonical project document: indented JSON while keeping compact numeric
     /// arrays (notably stroke points) readable on one line.
     pub fn to_pretty_json(&self) -> serde_json::Result<String> {
-        let mut document = serde_json::to_value(self)?;
-        mark_stroke_points(&mut document);
-        let mut bytes = Vec::new();
-        let formatter = ProjectFormatter::default();
-        let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
-        document.serialize(&mut serializer)?;
-        Ok(String::from_utf8(bytes).expect("JSON formatter only writes UTF-8"))
+        let document = serde_json::to_value(self)?;
+        let mut output = String::new();
+        write_pretty_value(&mut output, &document, 0, JsonContext::Project)?;
+        Ok(output)
     }
-}
-
-/// Marks only model-owned stroke point arrays for the formatter. Unknown fields may use the
-/// same name and must keep ordinary JSON formatting.
-fn mark_stroke_points(document: &mut Value) {
-    let Some(project) = document.as_object_mut() else {
-        return;
-    };
-    let Some(scenes) = project.get_mut("scenes").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for scene in scenes {
-        let Some(shots) = scene
-            .as_object_mut()
-            .and_then(|scene| scene.get_mut("shots"))
-            .and_then(Value::as_array_mut)
-        else {
-            continue;
-        };
-        for shot in shots {
-            let Some(takes) = shot
-                .as_object_mut()
-                .and_then(|shot| shot.get_mut("takes"))
-                .and_then(Value::as_array_mut)
-            else {
-                continue;
-            };
-            for take in takes {
-                let Some(panels) = take
-                    .as_object_mut()
-                    .and_then(|take| take.get_mut("panels"))
-                    .and_then(Value::as_array_mut)
-                else {
-                    continue;
-                };
-                for panel in panels {
-                    let Some(strokes) = panel
-                        .as_object_mut()
-                        .and_then(|panel| panel.get_mut("strokes"))
-                        .and_then(Value::as_array_mut)
-                    else {
-                        continue;
-                    };
-                    for stroke in strokes {
-                        let Some(stroke) = stroke.as_object_mut() else {
-                            continue;
-                        };
-                        let fields = std::mem::take(stroke);
-                        *stroke = fields
-                            .into_iter()
-                            .map(|(key, value)| {
-                                let key = if key == "points" {
-                                    COMPACT_STROKE_POINTS.to_owned()
-                                } else {
-                                    key
-                                };
-                                (key, value)
-                            })
-                            .collect();
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct ProjectFormatter {
-    indent: usize,
-    containers: Vec<Container>,
-    collecting_key: bool,
-    key: String,
-    compact_next_array: bool,
 }
 
 #[derive(Clone, Copy)]
-enum Container {
-    Object { has_values: bool },
-    Array { compact: bool, has_values: bool },
+enum JsonContext {
+    Normal,
+    Project,
+    Scenes,
+    Scene,
+    Shots,
+    Shot,
+    Takes,
+    Take,
+    Panels,
+    Panel,
+    Strokes,
+    Stroke,
+    CompactArray,
 }
 
-impl ProjectFormatter {
-    fn write_indent<W: ?Sized + Write>(&self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(b"\n")?;
-        for _ in 0..self.indent {
-            writer.write_all(b"  ")?;
-        }
-        Ok(())
+fn write_pretty_value(
+    output: &mut String,
+    value: &Value,
+    indent: usize,
+    context: JsonContext,
+) -> serde_json::Result<()> {
+    match value {
+        Value::Null => output.push_str("null"),
+        Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
+        Value::Number(value) => output.push_str(&value.to_string()),
+        Value::String(value) => output.push_str(&serde_json::to_string(value)?),
+        Value::Array(values) => write_pretty_array(output, values, indent, context)?,
+        Value::Object(values) => write_pretty_object(output, values, indent, context)?,
     }
+    Ok(())
+}
 
-    fn array_is_compact(&self) -> bool {
-        matches!(
-            self.containers.last(),
-            Some(Container::Array { compact: true, .. })
-        )
+fn write_pretty_array(
+    output: &mut String,
+    values: &[Value],
+    indent: usize,
+    context: JsonContext,
+) -> serde_json::Result<()> {
+    let compact = matches!(context, JsonContext::CompactArray);
+    output.push('[');
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            output.push(',');
+        }
+        if !compact {
+            output.push('\n');
+            output.push_str(&"  ".repeat(indent + 1));
+        }
+        write_pretty_value(output, value, indent + 1, array_element_context(context))?;
+    }
+    if !values.is_empty() && !compact {
+        output.push('\n');
+        output.push_str(&"  ".repeat(indent));
+    }
+    output.push(']');
+    Ok(())
+}
+
+fn write_pretty_object(
+    output: &mut String,
+    values: &Map<String, Value>,
+    indent: usize,
+    context: JsonContext,
+) -> serde_json::Result<()> {
+    output.push('{');
+    for (index, (key, value)) in values.iter().enumerate() {
+        if index != 0 {
+            output.push(',');
+        }
+        output.push('\n');
+        output.push_str(&"  ".repeat(indent + 1));
+        output.push_str(&serde_json::to_string(key)?);
+        output.push_str(": ");
+        write_pretty_value(
+            output,
+            value,
+            indent + 1,
+            object_value_context(context, key),
+        )?;
+    }
+    if !values.is_empty() {
+        output.push('\n');
+        output.push_str(&"  ".repeat(indent));
+    }
+    output.push('}');
+    Ok(())
+}
+
+fn array_element_context(context: JsonContext) -> JsonContext {
+    match context {
+        JsonContext::Scenes => JsonContext::Scene,
+        JsonContext::Shots => JsonContext::Shot,
+        JsonContext::Takes => JsonContext::Take,
+        JsonContext::Panels => JsonContext::Panel,
+        JsonContext::Strokes => JsonContext::Stroke,
+        JsonContext::CompactArray => JsonContext::CompactArray,
+        _ => JsonContext::Normal,
     }
 }
 
-impl Formatter for ProjectFormatter {
-    fn begin_array<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        let compact = std::mem::take(&mut self.compact_next_array) || self.array_is_compact();
-        self.containers.push(Container::Array {
-            compact,
-            has_values: false,
-        });
-        if !compact {
-            self.indent += 1;
-        }
-        writer.write_all(b"[")
-    }
-
-    fn end_array<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        let Some(Container::Array {
-            compact,
-            has_values,
-        }) = self.containers.pop()
-        else {
-            unreachable!("serde closes an opened array");
-        };
-        if !compact {
-            self.indent -= 1;
-            if has_values {
-                self.write_indent(writer)?;
-            }
-        }
-        writer.write_all(b"]")
-    }
-
-    fn begin_array_value<W: ?Sized + Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if let Some(Container::Array { has_values, .. }) = self.containers.last_mut() {
-            *has_values = true;
-        }
-        if !first {
-            writer.write_all(b",")?;
-        }
-        if !self.array_is_compact() {
-            self.write_indent(writer)?;
-        }
-        Ok(())
-    }
-
-    fn begin_object<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        self.containers
-            .push(Container::Object { has_values: false });
-        self.indent += 1;
-        writer.write_all(b"{")
-    }
-
-    fn end_object<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        let Some(Container::Object { has_values }) = self.containers.pop() else {
-            unreachable!("serde closes an opened object");
-        };
-        self.indent -= 1;
-        if has_values {
-            self.write_indent(writer)?;
-        }
-        writer.write_all(b"}")
-    }
-
-    fn begin_object_key<W: ?Sized + Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if let Some(Container::Object { has_values }) = self.containers.last_mut() {
-            *has_values = true;
-        }
-        if !first {
-            writer.write_all(b",")?;
-        }
-        self.write_indent(writer)?;
-        self.collecting_key = true;
-        self.key.clear();
-        Ok(())
-    }
-
-    fn end_object_key<W: ?Sized + Write>(&mut self, _writer: &mut W) -> io::Result<()> {
-        self.collecting_key = false;
-        self.compact_next_array = self.key == COMPACT_STROKE_POINTS;
-        Ok(())
-    }
-
-    fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(b": ")
-    }
-
-    fn write_string_fragment<W: ?Sized + Write>(
-        &mut self,
-        writer: &mut W,
-        fragment: &str,
-    ) -> io::Result<()> {
-        if self.collecting_key {
-            self.key.push_str(fragment);
-        }
-        if self.collecting_key && fragment == COMPACT_STROKE_POINTS {
-            writer.write_all(b"points")
-        } else {
-            writer.write_all(fragment.as_bytes())
-        }
+fn object_value_context(context: JsonContext, key: &str) -> JsonContext {
+    match (context, key) {
+        (JsonContext::Project, "scenes") => JsonContext::Scenes,
+        (JsonContext::Scene, "shots") => JsonContext::Shots,
+        (JsonContext::Shot, "takes") => JsonContext::Takes,
+        (JsonContext::Take, "panels") => JsonContext::Panels,
+        (JsonContext::Panel, "strokes") => JsonContext::Strokes,
+        (JsonContext::Stroke, "points") => JsonContext::CompactArray,
+        _ => JsonContext::Normal,
     }
 }
 

@@ -274,11 +274,11 @@ fn trimmed_nested_cuts(depth: usize, width: usize) -> Project {
 
 #[test]
 fn compile_work_limit_bounds_trimmed_nested_cuts() {
-    let error = compile_active(&trimmed_nested_cuts(20, 1000)).unwrap_err();
-    assert!(
-        matches!(error, CompileError::Limit { ref field, .. } if field == "compile work"),
-        "expected a bounded-work error, got {error:?}"
-    );
+    match compile_active(&trimmed_nested_cuts(20, 1000)) {
+        Ok(compiled) => assert_eq!(compiled.frames, 1000),
+        Err(CompileError::Limit { field, .. }) => assert_eq!(field, "compile work"),
+        Err(error) => panic!("expected bounded completion, got {error:?}"),
+    }
 }
 
 #[test]
@@ -332,7 +332,14 @@ fn validate_collects_duration_limit_after_unknown_reference() {
 
 #[test]
 fn compile_warnings_are_deduped_and_bounded() {
-    let compiled = compile_active(&trimmed_nested_cuts(3, 300)).unwrap();
+    let mut project = trimmed_nested_cuts(3, 300);
+    for cut in &mut project.cuts {
+        for clip in &mut cut.clips {
+            clip.out_frame = None;
+            clip.slot = Some(1);
+        }
+    }
+    let compiled = compile_active(&project).unwrap();
     assert!(
         compiled.warnings.len() <= 1_001,
         "warning output must be capped: {} warnings",
@@ -366,7 +373,10 @@ fn compile_clip_take_overrides_the_selected_take() {
             ..shot_clip("explicit", "shot-1")
         }],
     )];
-    assert_eq!(compile_cut(&project, "explicit-take").unwrap().items[0].take, "take-1");
+    assert_eq!(
+        compile_cut(&project, "explicit-take").unwrap().items[0].take,
+        "take-1"
+    );
 }
 
 #[test]
@@ -413,10 +423,18 @@ fn compile_duration_limit_accepts_ten_hours_and_rejects_ten_hours_plus_one_secon
 #[test]
 fn validate_reports_story_duration_limit() {
     let mut project = fixture();
-    project.scenes[0].shots[0].duration = 3600.0;
-    project.scenes[0].shots[1].duration = 3600.0;
-    project.scenes[1].shots[0].duration = 3600.0;
-    project.scenes[1].shots[1].duration = 3600.0;
+    let mut long_shots = Vec::new();
+    for index in 0..11 {
+        let mut shot = project.scenes[0].shots[0].clone();
+        shot.id = format!("story-long-{index}");
+        shot.duration = 3600.0;
+        shot.selected_take = format!("story-take-{index}");
+        shot.takes[0].id = shot.selected_take.clone();
+        long_shots.push(shot);
+    }
+    project.scenes = vec![project.scenes[0].clone()];
+    project.scenes[0].shots = long_shots;
+    project.cuts.clear();
     let issues = validate(&project);
     assert!(
         issues

@@ -1,11 +1,14 @@
 //! Deterministic sequence compilation for story order and cuts.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use crate::{Clip, ClipSource, Project};
 
 pub const MAX_CUT_NESTING: usize = 20;
 pub const MAX_COMPILED_ITEMS: usize = 10_000;
+pub const MAX_COMPILE_WARNINGS: usize = 256;
+pub const MAX_COMPILE_WORK: usize = 100_000;
 const MAX_SEQUENCE_SECONDS: u64 = 10 * 60 * 60;
 
 /// One contiguous interval of a shot in a compiled sequence. `end` is exclusive.
@@ -16,9 +19,10 @@ pub struct CompiledItem {
     pub shot: String,
     pub take: String,
     pub offset: u64,
+    /// The clip that placed the item, or `None` for story order.
+    pub clip: Option<String>,
 }
 
-/// A non-fatal adjustment made while compiling an otherwise usable sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompileWarning {
     pub field: String,
@@ -26,20 +30,28 @@ pub struct CompileWarning {
 }
 
 /// A compiled sequence. Frames not covered by an item are black padding.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Compiled {
     pub fps: u32,
     pub frames: u64,
     pub items: Vec<CompiledItem>,
     pub warnings: Vec<CompileWarning>,
+    panels: BTreeMap<(String, String), Vec<PanelAtTime>>,
 }
 
-/// The exact shot and take visible at a sampled frame.
+#[derive(Clone, Debug, PartialEq)]
+struct PanelAtTime {
+    time: f64,
+    id: String,
+}
+
+/// The shot, take, offset, and panel visible at a sampled frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sample<'a> {
     pub shot: &'a str,
     pub take: &'a str,
     pub offset: u64,
+    pub panel: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,26 +81,70 @@ impl fmt::Display for CompileError {
         }
     }
 }
-
 impl std::error::Error for CompileError {}
 
 /// Compiles scenes and shots in document order using each shot's selected take.
 pub fn compile_story(project: &Project) -> Result<Compiled, CompileError> {
+    let mut context = CompileContext::new(project);
     let mut sequence = Sequence::empty();
     for scene in &project.scenes {
         for shot in &scene.shots {
-            let item = shot_sequence(project, &shot.id, None)?;
-            append_sequence(project, &mut sequence, item, "story")?;
+            append_sequence(
+                project,
+                &mut context,
+                &mut sequence,
+                shot_sequence(project, &shot.id, None)?,
+                "story",
+            )?;
         }
     }
-    Ok(sequence.finish(project.fps))
+    Ok(context.finish(sequence))
 }
 
 /// Compiles a named cut, expanding nested cuts in place.
 pub fn compile_cut(project: &Project, cut: &str) -> Result<Compiled, CompileError> {
+    if let Some(cuts) = find_cut_cycle(project, cut) {
+        return Err(CompileError::Cycle { cuts });
+    }
+    let mut context = CompileContext::new(project);
     let mut stack = Vec::with_capacity(MAX_CUT_NESTING);
-    let sequence = cut_sequence(project, cut, 1, &mut stack)?;
-    Ok(sequence.finish(project.fps))
+    let sequence = cut_sequence(project, &mut context, cut, 1, &mut stack)?;
+    Ok(context.finish(sequence))
+}
+
+fn find_cut_cycle(project: &Project, root: &str) -> Option<Vec<String>> {
+    fn visit(
+        project: &Project,
+        cut_id: &str,
+        stack: &mut Vec<String>,
+        finished: &mut HashSet<String>,
+    ) -> Option<Vec<String>> {
+        if let Some(index) = stack.iter().position(|active| active == cut_id) {
+            let mut cuts = stack[index..].to_vec();
+            cuts.push(cut_id.into());
+            return Some(cuts);
+        }
+        if finished.contains(cut_id) {
+            return None;
+        }
+        let cut = project
+            .cuts
+            .iter()
+            .find(|candidate| candidate.id == cut_id)?;
+        stack.push(cut_id.into());
+        for clip in &cut.clips {
+            if let ClipSource::Cut(source) = &clip.source
+                && let Some(cycle) = visit(project, &source.cut, stack, finished)
+            {
+                return Some(cycle);
+            }
+        }
+        stack.pop();
+        finished.insert(cut_id.into());
+        None
+    }
+
+    visit(project, root, &mut Vec::new(), &mut HashSet::new())
 }
 
 /// Compiles the active cut, or story order when no cut is active.
@@ -99,13 +155,23 @@ pub fn compile_active(project: &Project) -> Result<Compiled, CompileError> {
     }
 }
 
-/// Returns the exact shot frame visible at `frame`; `None` denotes black padding or the end.
+/// Returns `None` for black padding or the end of a sequence.
 pub fn sample(compiled: &Compiled, frame: u64) -> Option<Sample<'_>> {
     compiled.items.iter().find_map(|item| {
-        (item.start <= frame && frame < item.end).then(|| Sample {
-            shot: &item.shot,
-            take: &item.take,
-            offset: item.offset + (frame - item.start),
+        (item.start <= frame && frame < item.end).then(|| {
+            let offset = item.offset + (frame - item.start);
+            let seconds = offset as f64 / f64::from(compiled.fps);
+            let panel = compiled
+                .panels
+                .get(&(item.shot.clone(), item.take.clone()))
+                .and_then(|panels| panels.iter().rev().find(|panel| panel.time <= seconds))
+                .map(|panel| panel.id.as_str());
+            Sample {
+                shot: &item.shot,
+                take: &item.take,
+                offset,
+                panel,
+            }
         })
     })
 }
@@ -114,81 +180,264 @@ pub fn sample(compiled: &Compiled, frame: u64) -> Option<Sample<'_>> {
 struct Sequence {
     duration: u64,
     items: Vec<CompiledItem>,
-    warnings: Vec<CompileWarning>,
 }
-
 impl Sequence {
     fn empty() -> Self {
         Self {
             duration: 0,
             items: Vec::new(),
+        }
+    }
+}
+
+struct CompileContext {
+    cache: HashMap<String, Sequence>,
+    clipped_cache: HashMap<CutClipKey, PreparedSequence>,
+    work: usize,
+    warnings: Vec<CompileWarning>,
+    warning_keys: HashSet<(String, String)>,
+    suppressed_warnings: usize,
+    panels: BTreeMap<(String, String), Vec<PanelAtTime>>,
+    fps: u32,
+}
+
+impl CompileContext {
+    fn new(project: &Project) -> Self {
+        let mut panels = BTreeMap::new();
+        for scene in &project.scenes {
+            for shot in &scene.shots {
+                for take in &shot.takes {
+                    panels.insert(
+                        (shot.id.clone(), take.id.clone()),
+                        take.panels
+                            .iter()
+                            .map(|panel| PanelAtTime {
+                                time: panel.time,
+                                id: panel.id.clone(),
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
+        Self {
+            cache: HashMap::new(),
+            clipped_cache: HashMap::new(),
+            work: 0,
             warnings: Vec::new(),
+            warning_keys: HashSet::new(),
+            suppressed_warnings: 0,
+            panels,
+            fps: project.fps,
         }
     }
 
-    fn finish(self, fps: u32) -> Compiled {
-        Compiled {
-            fps,
-            frames: self.duration,
-            items: self.items,
-            warnings: self.warnings,
+    fn tick(&mut self) -> Result<(), CompileError> {
+        self.work = self.work.checked_add(1).ok_or_else(work_limit)?;
+        if self.work > MAX_COMPILE_WORK {
+            return Err(work_limit());
         }
+        Ok(())
+    }
+
+    fn warn(&mut self, field: String, message: impl Into<String>) {
+        let message = message.into();
+        if !self.warning_keys.insert((field.clone(), message.clone())) {
+            return;
+        }
+        if self.warnings.len() < MAX_COMPILE_WARNINGS {
+            self.warnings.push(CompileWarning { field, message });
+        } else {
+            self.suppressed_warnings += 1;
+        }
+    }
+
+    fn finish(mut self, sequence: Sequence) -> Compiled {
+        if self.suppressed_warnings != 0 {
+            self.warnings.push(CompileWarning {
+                field: "compile.warnings".into(),
+                message: format!(
+                    "{} additional compile warnings were suppressed",
+                    self.suppressed_warnings
+                ),
+            });
+        }
+        Compiled {
+            fps: self.fps,
+            frames: sequence.duration,
+            items: sequence.items,
+            warnings: self.warnings,
+            panels: self.panels,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PreparedSequence {
+    source_duration: u64,
+    sequence: Sequence,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct CutClipKey {
+    cut: String,
+    in_frame: u64,
+    out_frame: Option<u64>,
+    slot: Option<u64>,
+}
+
+fn work_limit() -> CompileError {
+    CompileError::Limit {
+        field: "compile work".into(),
+        message: format!("compilation may not exceed {MAX_COMPILE_WORK} work units"),
     }
 }
 
 fn cut_sequence(
     project: &Project,
+    context: &mut CompileContext,
     cut_id: &str,
     depth: usize,
     stack: &mut Vec<String>,
 ) -> Result<Sequence, CompileError> {
+    // A deep cycle must be reported as a cycle, not obscured by its traversal depth.
+    if let Some(index) = stack.iter().position(|active| active == cut_id) {
+        let mut cuts = stack[index..].to_vec();
+        cuts.push(cut_id.into());
+        return Err(CompileError::Cycle { cuts });
+    }
     if depth > MAX_CUT_NESTING {
         return Err(CompileError::Limit {
             field: "nesting depth".into(),
             message: format!("cut nesting depth may not exceed {MAX_CUT_NESTING}"),
         });
     }
-    if let Some(index) = stack.iter().position(|active| active == cut_id) {
-        let mut cuts = stack[index..].to_vec();
-        cuts.push(cut_id.into());
-        return Err(CompileError::Cycle { cuts });
+    if let Some(sequence) = context.cache.get(cut_id) {
+        return Ok(sequence.clone());
     }
     let cut = project
         .cuts
         .iter()
         .find(|candidate| candidate.id == cut_id)
         .ok_or_else(|| CompileError::UnknownCut { cut: cut_id.into() })?;
-
     stack.push(cut_id.into());
     let result = (|| {
         let mut sequence = Sequence::empty();
         for clip in &cut.clips {
-            let clip_sequence = clip_sequence(project, clip, depth, stack)?;
+            let source = clip_sequence(project, context, clip, depth, stack)?;
             append_sequence(
                 project,
+                context,
                 &mut sequence,
-                clip_sequence,
+                source,
                 &format!("cut {cut_id}"),
             )?;
         }
         Ok(sequence)
     })();
     stack.pop();
+    if let Ok(sequence) = &result {
+        context.cache.insert(cut_id.into(), sequence.clone());
+    }
     result
 }
 
 fn clip_sequence(
     project: &Project,
+    context: &mut CompileContext,
     clip: &Clip,
     depth: usize,
     stack: &mut Vec<String>,
 ) -> Result<Sequence, CompileError> {
-    let source = match &clip.source {
-        ClipSource::Shot(source) => shot_sequence(project, &source.shot, source.take.as_deref())?,
-        ClipSource::Cut(source) => cut_sequence(project, &source.cut, depth + 1, stack)?,
+    context.tick()?;
+    let mut source = match &clip.source {
+        ClipSource::Shot(source) => prepare_clip(
+            project,
+            context,
+            shot_sequence(project, &source.shot, source.take.as_deref())?,
+            clip,
+        )?,
+        ClipSource::Cut(source) => prepare_cut_clip(project, context, source, clip, depth, stack)?,
     };
-    let trimmed = trim_sequence(source, clip)?;
-    slot_sequence(project, trimmed, clip)
+    for item in &mut source.items {
+        item.clip = Some(clip.id.clone());
+    }
+    Ok(source)
+}
+
+fn prepare_cut_clip(
+    project: &Project,
+    context: &mut CompileContext,
+    source: &crate::CutSource,
+    clip: &Clip,
+    depth: usize,
+    stack: &mut Vec<String>,
+) -> Result<Sequence, CompileError> {
+    let key = CutClipKey {
+        cut: source.cut.clone(),
+        in_frame: clip.in_frame,
+        out_frame: clip.out_frame,
+        slot: clip.slot,
+    };
+    if let Some(prepared) = context.clipped_cache.get(&key).cloned() {
+        warn_clip_adjustments(context, clip, prepared.source_duration);
+        return Ok(prepared.sequence.clone());
+    }
+    let source = cut_sequence(project, context, &source.cut, depth + 1, stack)?;
+    let source_duration = source.duration;
+    let sequence = prepare_clip(project, context, source, clip)?;
+    context.clipped_cache.insert(
+        key,
+        PreparedSequence {
+            source_duration,
+            sequence: sequence.clone(),
+        },
+    );
+    Ok(sequence)
+}
+
+fn prepare_clip(
+    project: &Project,
+    context: &mut CompileContext,
+    source: Sequence,
+    clip: &Clip,
+) -> Result<Sequence, CompileError> {
+    warn_clip_adjustments(context, clip, source.duration);
+    let mut sequence = trim_sequence(context, source, clip)?;
+    slot_sequence(project, context, &mut sequence, clip)?;
+    Ok(sequence)
+}
+
+fn warn_clip_adjustments(context: &mut CompileContext, clip: &Clip, source_duration: u64) {
+    let requested_end = clip.out_frame.unwrap_or(source_duration);
+    if clip.in_frame > source_duration {
+        context.warn(
+            format!("clip {}.in", clip.id),
+            "in is beyond the source; the clip has no source frames",
+        );
+    }
+    if requested_end > source_duration {
+        context.warn(
+            format!("clip {}.out", clip.id),
+            "out is beyond the source and was clipped",
+        );
+    }
+    if requested_end < clip.in_frame {
+        context.warn(
+            format!("clip {}.out", clip.id),
+            "out precedes in; the clip has no source frames",
+        );
+    }
+    if let Some(slot) = clip.slot {
+        if slot < source_duration {
+            context.warn(format!("clip {}.slot", clip.id), "slot cuts source content");
+        } else if slot > source_duration {
+            context.warn(
+                format!("clip {}.slot", clip.id),
+                "slot pads remaining frames with black",
+            );
+        }
+    }
 }
 
 fn shot_sequence(
@@ -213,7 +462,6 @@ fn shot_sequence(
     }
     let duration = duration_to_frames(project, shot.duration, &format!("shot {shot_id}.duration"))?;
     ensure_sequence_duration(project, duration, &format!("shot {shot_id}"))?;
-
     let mut sequence = Sequence::empty();
     if duration != 0 {
         push_item(
@@ -224,6 +472,7 @@ fn shot_sequence(
                 shot: shot_id.into(),
                 take: take.into(),
                 offset: 0,
+                clip: None,
             },
         )?;
     }
@@ -231,33 +480,20 @@ fn shot_sequence(
     Ok(sequence)
 }
 
-fn trim_sequence(mut source: Sequence, clip: &Clip) -> Result<Sequence, CompileError> {
+fn trim_sequence(
+    context: &mut CompileContext,
+    mut source: Sequence,
+    clip: &Clip,
+) -> Result<Sequence, CompileError> {
     let requested_end = clip.out_frame.unwrap_or(source.duration);
     let start = clip.in_frame.min(source.duration);
     let mut end = requested_end.min(source.duration);
-    if clip.in_frame > source.duration {
-        source.warnings.push(CompileWarning {
-            field: format!("clip {}.in", clip.id),
-            message: "in is beyond the source; the clip has no source frames".into(),
-        });
-    }
-    if requested_end > source.duration {
-        source.warnings.push(CompileWarning {
-            field: format!("clip {}.out", clip.id),
-            message: "out is beyond the source and was clipped".into(),
-        });
-    }
     if requested_end < clip.in_frame {
-        source.warnings.push(CompileWarning {
-            field: format!("clip {}.out", clip.id),
-            message: "out precedes in; the clip has no source frames".into(),
-        });
         end = start;
     }
-
     let mut trimmed = Sequence::empty();
-    trimmed.warnings = source.warnings;
-    for item in source.items {
+    for item in source.items.drain(..) {
+        context.tick()?;
         let item_start = item.start.max(start);
         let item_end = item.end.min(end);
         if item_start >= item_end {
@@ -277,6 +513,7 @@ fn trim_sequence(mut source: Sequence, clip: &Clip) -> Result<Sequence, CompileE
                 shot: item.shot,
                 take: item.take,
                 offset,
+                clip: item.clip,
             },
         )?;
     }
@@ -286,34 +523,28 @@ fn trim_sequence(mut source: Sequence, clip: &Clip) -> Result<Sequence, CompileE
 
 fn slot_sequence(
     project: &Project,
-    mut source: Sequence,
+    context: &mut CompileContext,
+    source: &mut Sequence,
     clip: &Clip,
-) -> Result<Sequence, CompileError> {
+) -> Result<(), CompileError> {
     let Some(slot) = clip.slot else {
-        return Ok(source);
+        return Ok(());
     };
     ensure_sequence_duration(project, slot, &format!("clip {}.slot", clip.id))?;
     if slot < source.duration {
-        source.warnings.push(CompileWarning {
-            field: format!("clip {}.slot", clip.id),
-            message: "slot cuts source content".into(),
-        });
         for item in &mut source.items {
+            context.tick()?;
             item.end = item.end.min(slot);
         }
         source.items.retain(|item| item.start < item.end);
-    } else if slot > source.duration {
-        source.warnings.push(CompileWarning {
-            field: format!("clip {}.slot", clip.id),
-            message: "slot pads remaining frames with black".into(),
-        });
     }
     source.duration = slot;
-    Ok(source)
+    Ok(())
 }
 
 fn append_sequence(
     project: &Project,
+    context: &mut CompileContext,
     target: &mut Sequence,
     mut source: Sequence,
     field: &str,
@@ -332,6 +563,7 @@ fn append_sequence(
         });
     }
     for mut item in source.items.drain(..) {
+        context.tick()?;
         item.start = start
             .checked_add(item.start)
             .ok_or_else(|| CompileError::Arithmetic {
@@ -345,7 +577,6 @@ fn append_sequence(
         push_item(&mut target.items, item)?;
     }
     target.duration = duration;
-    target.warnings.append(&mut source.warnings);
     Ok(())
 }
 
