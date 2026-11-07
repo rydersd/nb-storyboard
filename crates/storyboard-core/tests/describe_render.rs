@@ -1,4 +1,8 @@
-use std::path::Path;
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use storyboard_core::{
     Layer, Project, RenderMode, Stroke, compile_story, describe_panel, describe_project,
@@ -273,4 +277,192 @@ fn render_warns_on_overflow() {
             .iter()
             .any(|warning| warning.field.contains("overflow"))
     );
+}
+
+#[test]
+fn render_fit_fill_downsamples_thin_grid() {
+    let root = tempfile::tempdir().expect("temporary project root");
+    fs::create_dir(root.path().join("sources")).expect("sources directory");
+    let mut grid = image::RgbaImage::from_pixel(1920, 1080, image::Rgba([255, 255, 255, 255]));
+    for x in (0..1920).step_by(12) {
+        for y in 0..1080 {
+            grid.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+        }
+    }
+    for y in (0..1080).step_by(12) {
+        for x in 0..1920 {
+            grid.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+        }
+    }
+    grid.save(root.path().join("sources/grid.png"))
+        .expect("grid PNG");
+
+    let mut project = fixture();
+    project.format.width = 1920;
+    project.format.height = 1080;
+    panel(&mut project, 0).layers = vec![Layer {
+        id: "grid".into(),
+        layer_type: "image".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+        opacity: 1.0,
+        hidden: false,
+        label: String::new(),
+        src: Some("sources/grid.png".into()),
+        fit: Some("fill".into()),
+        crop: None,
+        text: None,
+        font_size: None,
+        weight: None,
+        align: None,
+        color: None,
+        fill: None,
+        extra: Default::default(),
+    }];
+    let pixels = rgba(
+        &render_panel(
+            &project,
+            root.path(),
+            "shot-1",
+            "take-1",
+            "panel-1",
+            320,
+            RenderMode::Stage,
+        )
+        .expect("grid renders"),
+    );
+
+    for y in (0..pixels.height()).step_by(2) {
+        assert!(
+            pixels.get_pixel(1, y)[0] < 245,
+            "horizontal grid line vanished at output row {y}"
+        );
+    }
+    for x in (0..pixels.width()).step_by(2) {
+        assert!(
+            pixels.get_pixel(x, 1)[0] < 245,
+            "vertical grid line vanished at output column {x}"
+        );
+    }
+}
+
+#[test]
+fn render_extreme_text_is_bounded_and_warns() {
+    let mut project = fixture();
+    project.format.width = 2;
+    project.format.height = 1;
+    panel(&mut project, 0).layers = vec![Layer {
+        id: "large-text".into(),
+        layer_type: "text".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 2.0,
+        height: 1.0,
+        opacity: 1.0,
+        hidden: false,
+        label: String::new(),
+        src: None,
+        fit: None,
+        crop: None,
+        text: Some("M".repeat(20_000)),
+        font_size: Some(4096.0),
+        weight: Some("regular".into()),
+        align: Some("left".into()),
+        color: Some("black".into()),
+        fill: None,
+        extra: Default::default(),
+    }];
+    let started = Instant::now();
+    let rendered = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        8192,
+        RenderMode::Stage,
+    )
+    .expect("validated extreme text renders");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(rendered.warnings.iter().any(|warning| {
+        warning.message.contains("font size") || warning.message.contains("layout")
+    }));
+}
+
+#[test]
+fn render_board_caption_uses_shot_timing_not_panel_offset() {
+    let mut project = fixture();
+    let mut later = panel(&mut project, 0).clone();
+    later.id = "panel-later".into();
+    later.time = 1.0;
+    project.scenes[0].shots[0].takes[0].panels.push(later);
+    let first = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        320,
+        RenderMode::Board,
+    )
+    .expect("first board");
+    let second = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-later",
+        320,
+        RenderMode::Board,
+    )
+    .expect("later board");
+    assert_eq!(first.png, second.png, "caption should not show panel offset");
+}
+
+#[test]
+fn render_cut_sheet_has_gutters_and_distinct_tiles() {
+    let mut project = fixture();
+    for (index, color) in ["red", "green", "blue", "yellow"].iter().enumerate() {
+        panel(&mut project, index).background = (*color).into();
+    }
+    let compiled = compile_story(&project).expect("compiled sequence");
+    let rendered = render_cut_sheet(&project, Path::new("."), &compiled, 480).expect("sheet");
+    let pixels = rgba(&rendered);
+    let gutter = pixels.get_pixel(160, 4).0;
+    assert_eq!(gutter[..3], [232, 229, 222], "tiles need visible gutters");
+    for (x, expected) in [(40, [255, 0, 0]), (200, [0, 128, 0]), (360, [0, 0, 255])] {
+        let pixel = pixels.get_pixel(x, 40).0;
+        assert_eq!(pixel[..3], expected, "tile at x={x} lost its shot color");
+    }
+}
+
+#[test]
+fn describe_panel_includes_rendering_context_and_sources() {
+    let mut project = fixture();
+    let shot = &mut project.scenes[0].shots[0];
+    shot.speaker = "Ari".into();
+    shot.camera = "wide".into();
+    shot.refs = vec!["sources/shot-ref.png".into()];
+    shot.takes[0].refs = vec!["sources/take-ref.png".into()];
+    let panel = &mut shot.takes[0].panels[0];
+    panel.direction = "Push in".into();
+    panel.layers[0].label = "Backdrop".into();
+    let description = describe_panel(&project, "shot-1", "take-1", "panel-1").expect("description");
+    for expected in [
+        "Duration: 2.000s",
+        "Speaker: Ari",
+        "Camera: wide",
+        "Action:",
+        "Dialogue:",
+        "Direction: Push in",
+        "Layers (1)",
+        "solid",
+        "Strokes: 1",
+        "sources/shot-ref.png",
+        "sources/take-ref.png",
+    ] {
+        assert!(description.contains(expected), "missing {expected:?}: {description}");
+    }
 }
