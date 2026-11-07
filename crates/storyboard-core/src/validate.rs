@@ -1,12 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::compile::analyze_cuts;
-use crate::{
-    Author, ClipSource, CompileError, Layer, Pin, Project, compile_story, ids::is_valid_id,
-    parse_color,
+use crate::compile::{
+    MAX_CLIPS_PER_CUT, MAX_CUTS, MAX_SCENES, MAX_SHOTS, ProjectIndex, analyze_cuts_with_index,
+    check_count_limits, preflight_story,
 };
+use crate::{Author, ClipSource, CompileError, Layer, Pin, Project, ids::is_valid_id, parse_color};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationIssue {
@@ -51,7 +51,7 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
             &["24", "25", "30", "60"],
         ));
     }
-    limit(&mut issues, "scenes", project.scenes.len(), 500);
+    limit(&mut issues, "scenes", project.scenes.len(), MAX_SCENES);
     text(&mut issues, "title", &project.title);
     dimension(&mut issues, "format.width", project.format.width);
     dimension(&mut issues, "format.height", project.format.height);
@@ -64,6 +64,7 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
     let mut cut_ids = HashSet::new();
     let mut clip_ids = HashSet::new();
     let mut sticky_ids = HashSet::new();
+    let mut shots_by_id = HashMap::new();
 
     for (scene_index, scene) in project.scenes.iter().enumerate() {
         let path = format!("scenes[{scene_index}]");
@@ -76,6 +77,7 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
         text(&mut issues, &format!("{path}.title"), &scene.title);
         for (shot_index, shot) in scene.shots.iter().enumerate() {
             let path = format!("{path}.shots[{shot_index}]");
+            shots_by_id.entry(shot.id.as_str()).or_insert(shot);
             id(&mut issues, &mut shot_ids, &format!("{path}.id"), &shot.id);
             text(&mut issues, &format!("{path}.title"), &shot.title);
             text(&mut issues, &format!("{path}.action"), &shot.action);
@@ -160,7 +162,7 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
         &mut issues,
         "shots",
         project.scenes.iter().map(|scene| scene.shots.len()).sum(),
-        2000,
+        MAX_SHOTS,
     );
     for (scene_index, scene) in project.scenes.iter().enumerate() {
         for (shot_index, shot) in scene.shots.iter().enumerate() {
@@ -179,12 +181,22 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
         }
     }
 
-    limit(&mut issues, "cuts", project.cuts.len(), 100);
+    limit(&mut issues, "cuts", project.cuts.len(), MAX_CUTS);
+    let cuts_by_id: HashMap<_, _> = project
+        .cuts
+        .iter()
+        .map(|cut| (cut.id.as_str(), cut))
+        .collect();
     for (cut_index, cut) in project.cuts.iter().enumerate() {
         let path = format!("cuts[{cut_index}]");
         id(&mut issues, &mut cut_ids, &format!("{path}.id"), &cut.id);
         text(&mut issues, &format!("{path}.name"), &cut.name);
-        limit(&mut issues, format!("{path}.clips"), cut.clips.len(), 1000);
+        limit(
+            &mut issues,
+            format!("{path}.clips"),
+            cut.clips.len(),
+            MAX_CLIPS_PER_CUT,
+        );
         for (clip_index, clip) in cut.clips.iter().enumerate() {
             let path = format!("{path}.clips[{clip_index}]");
             id(&mut issues, &mut clip_ids, &format!("{path}.id"), &clip.id);
@@ -213,20 +225,12 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
                         );
                     }
                     if let Some(take) = &source.take {
-                        let belongs = project
-                            .scenes
-                            .iter()
-                            .flat_map(|scene| &scene.shots)
-                            .find(|shot| shot.id == source.shot)
-                            .is_some_and(|shot| {
-                                shot.takes.iter().any(|candidate| candidate.id == *take)
-                            });
+                        let belongs = shots_by_id.get(source.shot.as_str()).is_some_and(|shot| {
+                            shot.takes.iter().any(|candidate| candidate.id == *take)
+                        });
                         if !belongs {
-                            let valid: HashSet<String> = project
-                                .scenes
-                                .iter()
-                                .flat_map(|scene| &scene.shots)
-                                .find(|shot| shot.id == source.shot)
+                            let valid: HashSet<String> = shots_by_id
+                                .get(source.shot.as_str())
                                 .map(|shot| shot.takes.iter().map(|take| take.id.clone()).collect())
                                 .unwrap_or_default();
                             reference(
@@ -238,12 +242,7 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
                         }
                     }
                 }
-                ClipSource::Cut(source)
-                    if !project
-                        .cuts
-                        .iter()
-                        .any(|candidate| candidate.id == source.cut) =>
-                {
+                ClipSource::Cut(source) if !cuts_by_id.contains_key(source.cut.as_str()) => {
                     reference(
                         &mut issues,
                         format!("{path}.source.cut"),
@@ -256,7 +255,7 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
         }
     }
     if let Some(active_cut) = &project.active_cut
-        && !project.cuts.iter().any(|cut| &cut.id == active_cut)
+        && !cuts_by_id.contains_key(active_cut.as_str())
     {
         reference(
             &mut issues,
@@ -302,10 +301,11 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
             &mut issues,
             &format!("{path}.pin"),
             &sticky.pin,
-            project,
             &scene_ids,
             &shot_ids,
             &cut_ids,
+            &shots_by_id,
+            &cuts_by_id,
         );
         if let Some(reply_to) = &sticky.reply_to
             && !project.stickies.iter().any(|sticky| &sticky.id == reply_to)
@@ -370,19 +370,29 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
 }
 
 fn validate_compile_limits(project: &Project, issues: &mut Vec<ValidationIssue>) {
-    compile_limit_issue(issues, "story", compile_story(project));
-    let analysis = analyze_cuts(project);
-    for (index, _) in project.cuts.iter().enumerate() {
+    if check_count_limits(project).is_err() {
+        return;
+    }
+    let mut issue_keys: HashSet<(String, String)> = issues
+        .iter()
+        .map(|issue| (issue.field.clone(), issue.message.clone()))
+        .collect();
+    compile_limit_issue(issues, &mut issue_keys, "story", preflight_story(project));
+    let index = ProjectIndex::new(project);
+    let analysis = analyze_cuts_with_index(project, &index);
+    for (cut_index, error) in analysis.validation_errors() {
         compile_limit_issue(
             issues,
-            &format!("cuts[{index}]"),
-            analysis.check_index(index),
+            &mut issue_keys,
+            &format!("cuts[{cut_index}]"),
+            Err::<(), _>(error),
         );
     }
 }
 
 fn compile_limit_issue<T>(
     issues: &mut Vec<ValidationIssue>,
+    issue_keys: &mut HashSet<(String, String)>,
     field: &str,
     result: Result<T, CompileError>,
 ) {
@@ -394,10 +404,7 @@ fn compile_limit_issue<T>(
     {
         let field = format!("{field}.compile");
         let message = error.to_string();
-        if !issues
-            .iter()
-            .any(|issue| issue.field == field && issue.message == message)
-        {
+        if issue_keys.insert((field.clone(), message.clone())) {
             issues.push(ValidationIssue::new(field, message));
         }
     }
@@ -627,10 +634,11 @@ fn validate_pin(
     issues: &mut Vec<ValidationIssue>,
     field: &str,
     pin: &Pin,
-    project: &Project,
     scene_ids: &HashSet<String>,
     shot_ids: &HashSet<String>,
     cut_ids: &HashSet<String>,
+    shots_by_id: &HashMap<&str, &crate::Shot>,
+    cuts_by_id: &HashMap<&str, &crate::Cut>,
 ) {
     let mut valid_for = |values: &HashSet<String>| {
         reference(issues, field, "pin does not resolve", values);
@@ -640,12 +648,7 @@ fn validate_pin(
         Pin::Scene(scene) if !scene_ids.contains(scene) => valid_for(scene_ids),
         Pin::Shot(shot) if !shot_ids.contains(shot) => valid_for(shot_ids),
         Pin::Take { shot, take } => {
-            if let Some(shot) = project
-                .scenes
-                .iter()
-                .flat_map(|scene| &scene.shots)
-                .find(|candidate| candidate.id == *shot)
-            {
+            if let Some(shot) = shots_by_id.get(shot.as_str()) {
                 if !shot.takes.iter().any(|candidate| candidate.id == *take) {
                     let valid = shot.takes.iter().map(|take| take.id.clone()).collect();
                     valid_for(&valid);
@@ -655,12 +658,7 @@ fn validate_pin(
             }
         }
         Pin::Panel { shot, take, panel } => {
-            let Some(shot) = project
-                .scenes
-                .iter()
-                .flat_map(|scene| &scene.shots)
-                .find(|candidate| candidate.id == *shot)
-            else {
+            let Some(shot) = shots_by_id.get(shot.as_str()) else {
                 return valid_for(shot_ids);
             };
             let Some(take) = shot.takes.iter().find(|candidate| candidate.id == *take) else {
@@ -678,12 +676,7 @@ fn validate_pin(
             panel,
             layer,
         } => {
-            let Some(shot) = project
-                .scenes
-                .iter()
-                .flat_map(|scene| &scene.shots)
-                .find(|candidate| candidate.id == *shot)
-            else {
+            let Some(shot) = shots_by_id.get(shot.as_str()) else {
                 return valid_for(shot_ids);
             };
             let Some(take) = shot.takes.iter().find(|candidate| candidate.id == *take) else {
@@ -700,7 +693,7 @@ fn validate_pin(
             }
         }
         Pin::Clip { cut, clip } => {
-            let Some(cut) = project.cuts.iter().find(|candidate| candidate.id == *cut) else {
+            let Some(cut) = cuts_by_id.get(cut.as_str()) else {
                 return valid_for(cut_ids);
             };
             if !cut.clips.iter().any(|candidate| candidate.id == *clip) {

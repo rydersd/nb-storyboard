@@ -230,11 +230,13 @@ fn compile_story_refuses_more_than_ten_thousand_items() {
 
     assert!(matches!(
         compile_story(&project),
-        Err(CompileError::Limit { ref field, .. }) if field == "compiled items"
+        Err(CompileError::Limit { ref field, .. }) if field == "shots"
     ));
-    assert!(validate(&project).iter().any(|issue| {
-        issue.field == "story.compile" && issue.message.contains("10000 compiled items")
-    }));
+    assert!(
+        validate(&project)
+            .iter()
+            .any(|issue| issue.field == "shots")
+    );
 }
 
 #[test]
@@ -453,7 +455,7 @@ fn compile_thirty_thousand_cut_chain_returns_a_limit_error_without_stack_overflo
     project.active_cut = Some("chain-0".into());
     assert!(matches!(
         compile_active(&project),
-        Err(CompileError::Limit { ref field, .. }) if field == "nesting depth"
+        Err(CompileError::Limit { ref field, .. }) if field == "cuts"
     ));
 }
 
@@ -475,12 +477,11 @@ fn validate_analyzes_a_thirty_thousand_cut_chain_once() {
         .collect();
 
     let issues = validate(&project);
-    assert!(issues.iter().any(|issue| {
-        issue.field == "cuts[0].compile" && issue.message.contains("nesting depth")
-    }));
-    assert!(issues.iter().any(|issue| {
-        issue.field == "cuts[29979].compile" && issue.message.contains("nesting depth")
-    }));
+    assert!(issues.iter().any(|issue| issue.field == "cuts"));
+    assert!(
+        !issues.iter().any(|issue| issue.field.ends_with(".compile")),
+        "count breaches must skip compile analysis: {issues:?}"
+    );
 }
 
 #[test]
