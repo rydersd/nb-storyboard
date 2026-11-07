@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use image::GenericImageView;
 use storyboard_core::{
     Layer, Project, RenderMode, Stroke, compile_story, describe_panel, describe_project,
     describe_sequence, render_cut_sheet, render_panel,
@@ -132,8 +131,26 @@ fn render_bold_differs_from_regular() {
     panel(&mut regular, 0).layers = vec![text.clone()];
     let mut bold = regular.clone();
     panel(&mut bold, 0).layers[0].weight = Some("bold".into());
-    let regular = render_panel(&regular, Path::new("."), "shot-1", "take-1", "panel-1", 240, RenderMode::Stage).unwrap();
-    let bold = render_panel(&bold, Path::new("."), "shot-1", "take-1", "panel-1", 240, RenderMode::Stage).unwrap();
+    let regular = render_panel(
+        &regular,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        240,
+        RenderMode::Stage,
+    )
+    .unwrap();
+    let bold = render_panel(
+        &bold,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        240,
+        RenderMode::Stage,
+    )
+    .unwrap();
     assert_ne!(regular.png, bold.png);
 }
 
@@ -149,8 +166,26 @@ fn render_strokes_draw() {
         points: vec![[0.0, 0.0], [1440.0, 900.0]],
         extra: Default::default(),
     });
-    let without = render_panel(&without, Path::new("."), "shot-1", "take-1", "panel-1", 240, RenderMode::Stage).unwrap();
-    let with = render_panel(&with, Path::new("."), "shot-1", "take-1", "panel-1", 240, RenderMode::Stage).unwrap();
+    let without = render_panel(
+        &without,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        240,
+        RenderMode::Stage,
+    )
+    .unwrap();
+    let with = render_panel(
+        &with,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        240,
+        RenderMode::Stage,
+    )
+    .unwrap();
     assert_ne!(without.png, with.png);
 }
 
@@ -158,8 +193,26 @@ fn render_strokes_draw() {
 fn render_board_has_caption_strip() {
     let mut project = fixture();
     panel(&mut project, 0).direction = "Camera tracks left.".into();
-    let stage = render_panel(&project, Path::new("."), "shot-1", "take-1", "panel-1", 240, RenderMode::Stage).unwrap();
-    let board = render_panel(&project, Path::new("."), "shot-1", "take-1", "panel-1", 240, RenderMode::Board).unwrap();
+    let stage = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        240,
+        RenderMode::Stage,
+    )
+    .unwrap();
+    let board = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        240,
+        RenderMode::Board,
+    )
+    .unwrap();
     assert!(board.height > stage.height);
     assert_ne!(board.png, stage.png);
 }
@@ -204,6 +257,20 @@ fn render_warns_on_overflow() {
         fill: None,
         extra: Default::default(),
     }];
-    let rendered = render_panel(&project, Path::new("."), "shot-1", "take-1", "panel-1", 240, RenderMode::Stage).unwrap();
-    assert!(rendered.warnings.iter().any(|warning| warning.field.contains("overflow")));
+    let rendered = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        240,
+        RenderMode::Stage,
+    )
+    .unwrap();
+    assert!(
+        rendered
+            .warnings
+            .iter()
+            .any(|warning| warning.field.contains("overflow"))
+    );
 }
