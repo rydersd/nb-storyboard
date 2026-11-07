@@ -122,12 +122,19 @@ fn setup_extra_sticky(project: &mut Project) {
             kind: "note".into(),
             author: Author::Human,
             pin: Pin::None,
+            created: "2026-11-07T00:00:01Z".into(),
         },
     );
 }
 
 fn setup_refs(project: &mut Project) {
-    project.scenes[0].shots[0].refs = vec!["refs/first.png".into(), "refs/second.png".into()];
+    project
+        .scenes
+        .iter_mut()
+        .flat_map(|scene| &mut scene.shots)
+        .find(|shot| shot.id == "shot-1")
+        .unwrap()
+        .refs = vec!["refs/first.png".into(), "refs/second.png".into()];
 }
 
 #[derive(Clone)]
@@ -367,6 +374,7 @@ fn cases() -> Vec<Case> {
                 kind: "note".into(),
                 author: Author::Human,
                 pin: Pin::None,
+                created: "2026-11-07T00:00:01Z".into(),
             },
         },
         Case {
@@ -497,6 +505,7 @@ fn cases() -> Vec<Case> {
                 text: "Reply".into(),
                 kind: "note".into(),
                 author: Author::Human,
+                created: "2026-11-07T00:00:02Z".into(),
             },
         },
         Case {
@@ -531,7 +540,10 @@ fn assert_case_inverts(name: &str) {
         .unwrap_or_else(|error| panic!("{} failed: {error:?}", case.name));
     assert_ne!(project, original, "{} body must not be a no-op", case.name);
     for inverse in &applied.inverse {
-        assert!(inverse.is_internal(), "inverse must be internal: {inverse:?}");
+        assert!(
+            inverse.is_internal(),
+            "inverse must be internal: {inverse:?}"
+        );
         inverse
             .check_public()
             .expect_err("an inverse must be refused by the public operation layer");
@@ -610,7 +622,9 @@ fn op_json_round_trips_every_op_and_every_inverse() {
         let applied = apply(&mut project, &case.op).expect("case applies");
         for inverse in applied.inverse {
             let wire = serde_json::to_string(&inverse).expect("inverse serializes");
-            let decoded: Op = serde_json::from_str(&wire).expect("inverse deserializes");
+            let decoded: Op = serde_json::from_str(&wire).unwrap_or_else(|error| {
+                panic!("inverse deserializes for {}: {error}; {wire}", case.name)
+            });
             assert_eq!(decoded, inverse, "inverse round trip: {}", case.name);
         }
     }
@@ -626,10 +640,13 @@ fn check_public_recurses_through_batches_and_sticky_authors_recurse() {
                 kind: "note".into(),
                 author: Author::Human,
                 pin: Pin::None,
+                created: "2026-11-07T00:00:01Z".into(),
             }],
         }],
     };
-    public.check_public().expect("public nested batch is accepted");
+    public
+        .check_public()
+        .expect("public nested batch is accepted");
     assert_eq!(public.sticky_authors(), [&Author::Human]);
 
     let mut project = fixture();
@@ -754,10 +771,7 @@ fn duplicate_take_reports_take_panel_and_layer_ids() {
         copy.panels[0].layers[0].id.clone(),
     ]);
     assert_eq!(
-        applied
-            .created_ids
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
+        applied.created_ids.into_iter().collect::<BTreeSet<_>>(),
         expected
     );
 }
@@ -821,7 +835,10 @@ fn footprint_remove_claims_subtree_pins_layout_references_order_and_freed_ids() 
         "ids/panel",
         "ids/layer",
     ] {
-        assert!(applied.footprints.iter().any(|path| path == expected), "{expected}");
+        assert!(
+            applied.footprints.iter().any(|path| path == expected),
+            "{expected}"
+        );
     }
 }
 
@@ -861,7 +878,10 @@ fn footprint_groups_timing_trim_and_required_reads() {
         },
     )
     .unwrap();
-    assert!(trim.footprints.contains(&"cut/cut-main/clip/clip-1/trim".into()));
+    assert!(
+        trim.footprints
+            .contains(&"cut/cut-main/clip/clip-1/trim".into())
+    );
 
     let mut project = fixture();
     let add_clip = apply(
@@ -875,7 +895,11 @@ fn footprint_groups_timing_trim_and_required_reads() {
     )
     .unwrap();
     assert!(add_clip.footprints.contains(&"shot/shot-1".into()));
-    assert!(add_clip.footprints.contains(&"shot/shot-1/take/take-1".into()));
+    assert!(
+        add_clip
+            .footprints
+            .contains(&"shot/shot-1/take/take-1".into())
+    );
 }
 
 #[test]
@@ -1046,6 +1070,7 @@ fn pair_fixture() -> Project {
     let mut project = fixture();
     seed_unknown_fields(&mut project);
     setup_empty_scene(&mut project);
+    setup_extra_shot(&mut project);
     setup_extra_panel(&mut project);
     setup_extra_layer(&mut project);
     setup_extra_sticky(&mut project);
@@ -1070,7 +1095,10 @@ fn footprint_disjoint_pairs_commute_and_inverse_keeps_the_other_change() {
         let mut project = base.clone();
         let effect = apply(&mut project, op)
             .unwrap_or_else(|error| panic!("pair operation {name} must apply: {error:?}"));
-        assert_ne!(project, base, "pair operation {name} must change the fixture");
+        assert_ne!(
+            project, base,
+            "pair operation {name} must change the fixture"
+        );
         effects.push(effect);
     }
 
@@ -1120,7 +1148,10 @@ fn footprint_disjoint_pairs_commute_and_inverse_keeps_the_other_change() {
             );
         }
     }
-    assert!(checked >= 100, "only {checked} disjoint pairs were exercised");
+    assert!(
+        checked >= 100,
+        "only {checked} disjoint pairs were exercised"
+    );
     println!("disjoint pair matrix: {checked} pairs, 0 failures");
 }
 

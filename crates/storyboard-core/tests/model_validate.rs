@@ -31,8 +31,7 @@ fn model_keeps_unknown_fields_everywhere() {
         serde_json::json!("stroke");
     value["stickies"][0]["sticky_future"] = serde_json::json!("sticky");
     value["layout"]["layout_future"] = serde_json::json!("layout");
-    value["layout"]["positions"]["shot:shot-1"]["position_future"] =
-        serde_json::json!("position");
+    value["layout"]["positions"]["shot:shot-1"]["position_future"] = serde_json::json!("position");
 
     let project: Project = serde_json::from_value(value).unwrap();
     let written = serde_json::to_value(project).unwrap();
@@ -431,12 +430,7 @@ fn validate_limit_format() {
 fn validate_format_minimum_and_positions_limit() {
     let mut project = fixture();
     project.format.width = 0;
-    project
-        .layout
-        .positions
-        .get_mut("shot:shot-1")
-        .unwrap()
-        .x = 100_001.0;
+    project.layout.positions.get_mut("shot:shot-1").unwrap().x = 100_001.0;
     let issues = validate(&project);
     assert!(issues.iter().any(|issue| issue.field == "format.width"));
     assert!(
@@ -455,13 +449,27 @@ fn validate_allows_cross_kind_ids_with_typed_layout_keys() {
         storyboard_core::Position {
             x: 11.0,
             y: 12.0,
-            extra: Map::new(),
+            extra: serde_json::Map::new(),
         },
     );
 
     assert!(validate(&project).is_empty());
     assert!(project.layout.positions.contains_key("shot:shot-1"));
     assert!(project.layout.positions.contains_key("sticky:shot-1"));
+}
+
+#[test]
+fn validate_requires_typed_layout_keys() {
+    let mut project = fixture();
+    let position = project.layout.positions.remove("shot:shot-1").unwrap();
+    project.layout.positions.insert("shot-1".into(), position);
+
+    let issues = validate(&project);
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.field == "layout.positions.shot-1")
+    );
 }
 
 #[test]
