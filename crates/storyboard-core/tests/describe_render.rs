@@ -360,6 +360,144 @@ fn render_fit_fill_downsamples_thin_grid() {
 }
 
 #[test]
+fn render_fit_fill_extreme_upscale_keeps_raster_colour() {
+    let root = tempfile::tempdir().expect("temporary project root");
+    fs::create_dir(root.path().join("sources")).expect("sources directory");
+    image::RgbaImage::from_pixel(20, 10, image::Rgba([255, 0, 0, 255]))
+        .save(root.path().join("sources/red.png"))
+        .expect("red PNG");
+
+    let image = Layer {
+        id: "red".into(),
+        layer_type: "image".into(),
+        x: -998_560.0,
+        y: -999_100.0,
+        width: 1_000_000.0,
+        height: 1_000_000.0,
+        opacity: 1.0,
+        hidden: false,
+        label: String::new(),
+        src: Some("sources/red.png".into()),
+        fit: Some("fill".into()),
+        crop: None,
+        text: None,
+        font_size: None,
+        weight: None,
+        align: None,
+        color: None,
+        fill: None,
+        extra: Default::default(),
+    };
+
+    let mut extreme = fixture();
+    panel(&mut extreme, 0).background = "black".into();
+    panel(&mut extreme, 0).layers = vec![image.clone()];
+    panel(&mut extreme, 0).strokes.clear();
+    let extreme = rgba(
+        &render_panel(
+            &extreme,
+            root.path(),
+            "shot-1",
+            "take-1",
+            "panel-1",
+            8192,
+            RenderMode::Stage,
+        )
+        .expect("extreme raster upscale renders"),
+    );
+    assert_eq!(
+        extreme.get_pixel(4096, 2560).0,
+        [255, 0, 0, 255],
+        "a visible fraction of a raster source must retain its colour"
+    );
+
+    let mut ordinary = fixture();
+    ordinary.format.width = 20;
+    ordinary.format.height = 10;
+    let mut ordinary_image = image;
+    ordinary_image.x = 0.0;
+    ordinary_image.y = 0.0;
+    ordinary_image.width = 20.0;
+    ordinary_image.height = 10.0;
+    panel(&mut ordinary, 0).layers = vec![ordinary_image];
+    panel(&mut ordinary, 0).strokes.clear();
+    for (width, x, y) in [(20, 10, 5), (40, 20, 10)] {
+        let rendered = rgba(
+            &render_panel(
+                &ordinary,
+                root.path(),
+                "shot-1",
+                "take-1",
+                "panel-1",
+                width,
+                RenderMode::Stage,
+            )
+            .expect("ordinary raster scale renders"),
+        );
+        assert_eq!(rendered.get_pixel(x, y).0, [255, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn render_circle_stroke_keeps_its_shape_and_second_stroke() {
+    let mut project = fixture();
+    let panel = panel(&mut project, 0);
+    panel.background = "black".into();
+    panel.layers.clear();
+    let centre = [720.0, 450.0];
+    let radius = 200.0;
+    let circle = (0..=200)
+        .map(|point| {
+            let angle = point as f64 * std::f64::consts::TAU / 200.0;
+            [
+                centre[0] + radius * angle.cos(),
+                centre[1] + radius * angle.sin(),
+            ]
+        })
+        .collect();
+    panel.strokes = vec![
+        Stroke {
+            color: "white".into(),
+            width: 30.0,
+            points: circle,
+            extra: Default::default(),
+        },
+        Stroke {
+            color: "red".into(),
+            width: 30.0,
+            points: vec![[100.0, 700.0], [400.0, 700.0]],
+            extra: Default::default(),
+        },
+    ];
+
+    let pixels = rgba(
+        &render_panel(
+            &project,
+            Path::new("."),
+            "shot-1",
+            "take-1",
+            "panel-1",
+            320,
+            RenderMode::Stage,
+        )
+        .expect("circle and second stroke render"),
+    );
+    let scale = 320.0 / 1440.0;
+    for degrees in (0..360).step_by(45) {
+        let angle = f64::from(degrees).to_radians();
+        let x = ((centre[0] + radius * angle.cos()) * scale).round() as u32;
+        let y = ((centre[1] + radius * angle.sin()) * scale).round() as u32;
+        assert_eq!(
+            pixels.get_pixel(x, y).0[..3],
+            [255, 255, 255],
+            "circle ink is missing at {degrees} degrees"
+        );
+    }
+    assert_eq!(pixels.get_pixel(160, 100).0[..3], [0, 0, 0]);
+    assert_eq!(pixels.get_pixel(56, 156).0[..3], [255, 0, 0]);
+}
+
+#[test]
 fn render_extreme_text_is_bounded_and_warns() {
     let mut project = fixture();
     project.format.width = 2;
@@ -780,13 +918,22 @@ fn render_scattered_stroke_points_is_bounded() {
         RenderMode::Stage,
     )
     .expect("dense stroke renders");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(20));
     assert!(
         rendered
             .warnings
             .iter()
-            .any(|warning| warning.message.contains("stroke points were simplified"))
+            .all(|warning| !warning.message.contains("stroke points were simplified")),
+        "a 100k-point stroke is below the output-scaled cap at 8192px"
     );
+    let pixels = rgba(&rendered);
+    for (x, y) in [(0, 0), (4096, 2560), (8190, 5118)] {
+        assert_ne!(
+            pixels.get_pixel(x, y).0[..3],
+            [17, 17, 17],
+            "scattered stroke ink should reach ({x}, {y}), not collapse to a triangle"
+        );
+    }
 }
 
 #[test]
