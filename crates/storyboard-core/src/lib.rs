@@ -1,8 +1,10 @@
 //! The stable, file-format layer for storyboard projects.
 
 pub mod compile;
+pub mod footprint;
 pub mod ids;
 pub mod model;
+pub mod ops;
 pub mod validate;
 
 pub use compile::{
@@ -10,6 +12,7 @@ pub use compile::{
     compile_story, sample,
 };
 pub use model::*;
+pub use ops::{Applied, Op, OpError, Patch, RefTarget, apply};
 pub use validate::{ValidationIssue, validate};
 
 /// Parses exactly the SVG/CSS color subset accepted by the renderer.

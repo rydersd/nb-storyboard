@@ -80,38 +80,86 @@ inverse_tests! {
 #[test]
 fn op_remove_scene_inverts() {
     let mut project = fixture();
-    apply(&mut project, &Op::AddScene { id: Some("scene-extra".into()), title: "Extra".into(), index: None }).unwrap();
+    apply(
+        &mut project,
+        &Op::AddScene {
+            id: Some("scene-extra".into()),
+            title: "Extra".into(),
+            index: None,
+        },
+    )
+    .unwrap();
     let original = project.clone();
-    let applied = apply(&mut project, &Op::RemoveScene { scene: "scene-extra".into() }).unwrap();
-    for inverse in applied.inverse { apply(&mut project, &inverse).unwrap(); }
+    let applied = apply(
+        &mut project,
+        &Op::RemoveScene {
+            scene: "scene-extra".into(),
+        },
+    )
+    .unwrap();
+    for inverse in applied.inverse {
+        apply(&mut project, &inverse).unwrap();
+    }
     assert_eq!(project, original);
 }
 
 #[test]
 fn op_remove_ref_inverts() {
     let mut project = fixture();
-    let target = RefTarget::Shot { shot: "shot-1".into() };
-    apply(&mut project, &Op::AddRef { target: target.clone(), reference: "refs/old.png".into(), index: None }).unwrap();
+    let target = RefTarget::Shot {
+        shot: "shot-1".into(),
+    };
+    apply(
+        &mut project,
+        &Op::AddRef {
+            target: target.clone(),
+            reference: "refs/old.png".into(),
+            index: None,
+        },
+    )
+    .unwrap();
     let original = project.clone();
-    let applied = apply(&mut project, &Op::RemoveRef { target, reference: "refs/old.png".into() }).unwrap();
-    for inverse in applied.inverse { apply(&mut project, &inverse).unwrap(); }
+    let applied = apply(
+        &mut project,
+        &Op::RemoveRef {
+            target,
+            reference: "refs/old.png".into(),
+        },
+    )
+    .unwrap();
+    for inverse in applied.inverse {
+        apply(&mut project, &inverse).unwrap();
+    }
     assert_eq!(project, original);
 }
 
 #[test]
 fn op_patch_rejects_unknown_field() {
     let mut project = fixture();
-    let error = apply(&mut project, &Op::UpdateShot {
-        shot: "shot-1".into(),
-        patch: patch([("future", json!(true))]),
-    }).expect_err("unknown patches must be rejected");
+    let error = apply(
+        &mut project,
+        &Op::UpdateShot {
+            shot: "shot-1".into(),
+            patch: patch([("future", json!(true))]),
+        },
+    )
+    .expect_err("unknown patches must be rejected");
     assert!(error.valid.contains(&"title".to_owned()));
 }
 
 #[test]
 fn op_new_shot_has_take_and_panel() {
     let mut project = fixture();
-    apply(&mut project, &Op::AddShot { scene: "scene-1".into(), id: None, title: "New".into(), index: None }).unwrap();
+    apply(
+        &mut project,
+        &Op::AddShot {
+            scene: "scene-1".into(),
+            id: None,
+            title: "New".into(),
+            index: None,
+        },
+    )
+    .unwrap();
     let shot = project.scenes[0].shots.last().unwrap();
     assert_eq!(shot.takes.len(), 1);
     assert_eq!(shot.takes[0].panels.len(), 1);
@@ -121,22 +169,50 @@ fn op_new_shot_has_take_and_panel() {
 #[test]
 fn op_remove_shot_in_use_names_cuts() {
     let mut project = fixture();
-    let error = apply(&mut project, &Op::RemoveShot { shot: "shot-1".into() }).unwrap_err();
+    let error = apply(
+        &mut project,
+        &Op::RemoveShot {
+            shot: "shot-1".into(),
+        },
+    )
+    .unwrap_err();
     assert!(error.message.contains("Main"));
 }
 
 #[test]
 fn op_remove_selected_take_reselects() {
     let mut project = fixture();
-    apply(&mut project, &Op::SelectTake { shot: "shot-1".into(), take: "take-2".into() }).unwrap();
-    apply(&mut project, &Op::RemoveTake { shot: "shot-1".into(), take: "take-2".into() }).unwrap();
+    apply(
+        &mut project,
+        &Op::SelectTake {
+            shot: "shot-1".into(),
+            take: "take-2".into(),
+        },
+    )
+    .unwrap();
+    apply(
+        &mut project,
+        &Op::RemoveTake {
+            shot: "shot-1".into(),
+            take: "take-2".into(),
+        },
+    )
+    .unwrap();
     assert_eq!(project.scenes[0].shots[0].selected_take, "take-1");
 }
 
 #[test]
 fn op_remove_unpins_and_reports() {
     let mut project = fixture();
-    let applied = apply(&mut project, &Op::RemovePanel { shot: "shot-1".into(), take: "take-1".into(), panel: "panel-1".into() }).unwrap();
+    let applied = apply(
+        &mut project,
+        &Op::RemovePanel {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+        },
+    )
+    .unwrap();
     assert_eq!(applied.unpinned_stickies, ["sticky-1"]);
     assert_eq!(project.stickies[0].pin, Pin::None);
 }
@@ -145,11 +221,25 @@ fn op_remove_unpins_and_reports() {
 fn footprint_remove_touches_only_pinned_stickies() {
     let mut project = fixture();
     project.stickies.push(storyboard_core::Sticky {
-        id: "sticky-2".into(), text: "elsewhere".into(), kind: "note".into(), author: Author::Human,
-        pin: Pin::Shot("shot-2".into()), reply_to: None, resolved: false,
-        created: "2026-11-07T00:00:00Z".into(), extra: Map::new(),
+        id: "sticky-2".into(),
+        text: "elsewhere".into(),
+        kind: "note".into(),
+        author: Author::Human,
+        pin: Pin::Shot("shot-2".into()),
+        reply_to: None,
+        resolved: false,
+        created: "2026-11-07T00:00:00Z".into(),
+        extra: Map::new(),
     });
-    let applied = apply(&mut project, &Op::RemovePanel { shot: "shot-1".into(), take: "take-1".into(), panel: "panel-1".into() }).unwrap();
+    let applied = apply(
+        &mut project,
+        &Op::RemovePanel {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+        },
+    )
+    .unwrap();
     assert!(applied.footprints.contains(&"sticky/sticky-1".to_owned()));
     assert!(!applied.footprints.contains(&"sticky/sticky-2".to_owned()));
 }
@@ -157,7 +247,19 @@ fn footprint_remove_touches_only_pinned_stickies() {
 #[test]
 fn op_move_shot_keeps_identity() {
     let mut project = fixture();
-    apply(&mut project, &Op::MoveShotBetweenScenes { shot: "shot-2".into(), scene: "scene-2".into(), index: 1 }).unwrap();
-    let shot = project.scenes[1].shots.iter().find(|shot| shot.id == "shot-2").unwrap();
+    apply(
+        &mut project,
+        &Op::MoveShotBetweenScenes {
+            shot: "shot-2".into(),
+            scene: "scene-2".into(),
+            index: 1,
+        },
+    )
+    .unwrap();
+    let shot = project.scenes[1]
+        .shots
+        .iter()
+        .find(|shot| shot.id == "shot-2")
+        .unwrap();
     assert_eq!(shot.takes[0].id, "take-3");
 }
