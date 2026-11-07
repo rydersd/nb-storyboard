@@ -8,6 +8,8 @@ use serde_json::{Map, Value};
 
 pub type ExtraFields = Map<String, Value>;
 
+const COMPACT_STROKE_POINTS: &str = "__nb_storyboard_compact_stroke_points__";
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -44,11 +46,77 @@ impl Project {
     /// Produces the canonical project document: indented JSON while keeping compact numeric
     /// arrays (notably stroke points) readable on one line.
     pub fn to_pretty_json(&self) -> serde_json::Result<String> {
+        let mut document = serde_json::to_value(self)?;
+        mark_stroke_points(&mut document);
         let mut bytes = Vec::new();
         let formatter = ProjectFormatter::default();
         let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
-        self.serialize(&mut serializer)?;
+        document.serialize(&mut serializer)?;
         Ok(String::from_utf8(bytes).expect("JSON formatter only writes UTF-8"))
+    }
+}
+
+/// Marks only model-owned stroke point arrays for the formatter. Unknown fields may use the
+/// same name and must keep ordinary JSON formatting.
+fn mark_stroke_points(document: &mut Value) {
+    let Some(project) = document.as_object_mut() else {
+        return;
+    };
+    let Some(scenes) = project.get_mut("scenes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for scene in scenes {
+        let Some(shots) = scene
+            .as_object_mut()
+            .and_then(|scene| scene.get_mut("shots"))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for shot in shots {
+            let Some(takes) = shot
+                .as_object_mut()
+                .and_then(|shot| shot.get_mut("takes"))
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            for take in takes {
+                let Some(panels) = take
+                    .as_object_mut()
+                    .and_then(|take| take.get_mut("panels"))
+                    .and_then(Value::as_array_mut)
+                else {
+                    continue;
+                };
+                for panel in panels {
+                    let Some(strokes) = panel
+                        .as_object_mut()
+                        .and_then(|panel| panel.get_mut("strokes"))
+                        .and_then(Value::as_array_mut)
+                    else {
+                        continue;
+                    };
+                    for stroke in strokes {
+                        let Some(stroke) = stroke.as_object_mut() else {
+                            continue;
+                        };
+                        let fields = std::mem::take(stroke);
+                        *stroke = fields
+                            .into_iter()
+                            .map(|(key, value)| {
+                                let key = if key == "points" {
+                                    COMPACT_STROKE_POINTS.to_owned()
+                                } else {
+                                    key
+                                };
+                                (key, value)
+                            })
+                            .collect();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -168,7 +236,7 @@ impl Formatter for ProjectFormatter {
 
     fn end_object_key<W: ?Sized + Write>(&mut self, _writer: &mut W) -> io::Result<()> {
         self.collecting_key = false;
-        self.compact_next_array = self.key == "points";
+        self.compact_next_array = self.key == COMPACT_STROKE_POINTS;
         Ok(())
     }
 
@@ -184,7 +252,11 @@ impl Formatter for ProjectFormatter {
         if self.collecting_key {
             self.key.push_str(fragment);
         }
-        writer.write_all(fragment.as_bytes())
+        if self.collecting_key && fragment == COMPACT_STROKE_POINTS {
+            writer.write_all(b"points")
+        } else {
+            writer.write_all(fragment.as_bytes())
+        }
     }
 }
 
@@ -423,7 +495,7 @@ impl Serialize for ClipSource {
 impl<'de> Deserialize<'de> for ClipSource {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut map = ExtraFields::deserialize(deserializer)?;
-        match (map.remove("shot"), map.remove("cut")) {
+        match (map.shift_remove("shot"), map.shift_remove("cut")) {
             (Some(value), None) => Ok(Self::Shot(
                 ShotSource::from_wire_value(value, map).map_err(D::Error::custom)?,
             )),
@@ -470,7 +542,7 @@ fn object_fields(value: Value, kind: &str) -> Result<ExtraFields, String> {
 
 fn required_string(fields: &mut ExtraFields, key: &str, kind: &str) -> Result<String, String> {
     fields
-        .remove(key)
+        .shift_remove(key)
         .and_then(|value| value.as_str().map(ToOwned::to_owned))
         .ok_or_else(|| format!("{kind} requires a string {key}"))
 }
@@ -480,7 +552,7 @@ fn optional_string(
     key: &str,
     kind: &str,
 ) -> Result<Option<String>, String> {
-    match fields.remove(key) {
+    match fields.shift_remove(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
             .as_str()
@@ -553,7 +625,7 @@ impl<'de> Deserialize<'de> for Author {
         }
         let mut map = object_fields(value, "author").map_err(D::Error::custom)?;
         let agent = map
-            .remove("agent")
+            .shift_remove("agent")
             .ok_or_else(|| D::Error::custom("author must be human or an agent object"))?;
         let mut agent_fields = object_fields(agent, "agent author").map_err(D::Error::custom)?;
         let name =
