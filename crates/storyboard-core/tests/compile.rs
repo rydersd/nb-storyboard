@@ -274,11 +274,103 @@ fn trimmed_nested_cuts(depth: usize, width: usize) -> Project {
 
 #[test]
 fn compile_work_limit_bounds_trimmed_nested_cuts() {
-    match compile_active(&trimmed_nested_cuts(20, 1000)) {
-        Ok(compiled) => assert_eq!(compiled.frames, 1000),
-        Err(CompileError::Limit { field, .. }) => assert_eq!(field, "compile work"),
-        Err(error) => panic!("expected bounded completion, got {error:?}"),
+    let compiled = compile_active(&trimmed_nested_cuts(20, 1000))
+        .expect("a project within every specified limit must compile");
+    assert_eq!(compiled.frames, 1000);
+}
+
+#[test]
+fn compile_preflight_cycle_check_rejects_cycles() {
+    let mut project = fixture();
+    project.cuts = vec![cut("cycle", vec![cut_clip("cycle-clip", "cycle")])];
+    assert!(matches!(
+        compile_cut(&project, "cycle"),
+        Err(CompileError::Cycle { .. })
+    ));
+}
+
+#[test]
+fn compile_preflight_depth_check_uses_true_height_in_both_clip_orders() {
+    for direct_shot_first in [true, false] {
+        let mut project = nested_cuts(24);
+        let root = &mut project.cuts[0];
+        let direct = shot_clip("root-shot", "shot-1");
+        if direct_shot_first {
+            root.clips.insert(0, direct);
+        } else {
+            root.clips.push(direct);
+        }
+        assert!(matches!(
+            compile_active(&project),
+            Err(CompileError::Limit { ref field, .. }) if field == "nesting depth"
+        ));
     }
+}
+
+#[test]
+fn compile_preflight_item_check_rejects_expansion() {
+    assert!(matches!(
+        compile_active(&wide_cut(11)),
+        Err(CompileError::Limit { ref field, .. }) if field == "compiled items"
+    ));
+}
+
+fn legal_ten_thousand_items_at_depth_seven() -> Project {
+    let mut project = fixture();
+    project.cuts.clear();
+    project.cuts.push(cut(
+        "legal-0",
+        (0..10)
+            .map(|index| cut_clip(format!("root-{index}"), "legal-1"))
+            .collect(),
+    ));
+    for level in 1..6 {
+        project.cuts.push(cut(
+            format!("legal-{level}"),
+            vec![cut_clip(
+                format!("link-{level}"),
+                &format!("legal-{}", level + 1),
+            )],
+        ));
+    }
+    project.cuts.push(cut(
+        "legal-6",
+        (0..1000)
+            .map(|index| shot_clip(format!("leaf-{index}"), "shot-1"))
+            .collect(),
+    ));
+    project.active_cut = Some("legal-0".into());
+    project
+}
+
+#[test]
+fn compile_legal_ten_thousand_items_at_nesting_seven() {
+    let project = legal_ten_thousand_items_at_depth_seven();
+    assert!(validate(&project).is_empty());
+    assert_eq!(compile_active(&project).unwrap().items.len(), 10_000);
+}
+
+#[test]
+fn compile_thirty_thousand_cut_chain_returns_a_limit_error_without_stack_overflow() {
+    let mut project = fixture();
+    project.cuts = (0..30_000)
+        .map(|index| {
+            let clip = if index == 29_999 {
+                shot_clip(format!("chain-clip-{index}"), "shot-1")
+            } else {
+                cut_clip(
+                    format!("chain-clip-{index}"),
+                    &format!("chain-{}", index + 1),
+                )
+            };
+            cut(format!("chain-{index}"), vec![clip])
+        })
+        .collect();
+    project.active_cut = Some("chain-0".into());
+    assert!(matches!(
+        compile_active(&project),
+        Err(CompileError::Limit { ref field, .. }) if field == "nesting depth"
+    ));
 }
 
 #[test]
@@ -440,6 +532,78 @@ fn validate_reports_story_duration_limit() {
         issues
             .iter()
             .any(|issue| issue.field == "story.compile" && issue.message.contains("10 hours")),
+        "issues: {issues:?}"
+    );
+}
+
+fn project_with_unknown_selected_take_and_duration_breach() -> Project {
+    let mut project = fixture();
+    let mut invalid = project.scenes[0].shots[0].clone();
+    invalid.id = "invalid-selected-take".into();
+    invalid.duration = 3600.0;
+    invalid.selected_take = "missing-take".into();
+
+    let mut shots = vec![invalid];
+    for index in 0..11 {
+        let mut shot = project.scenes[0].shots[0].clone();
+        shot.id = format!("long-shot-{index}");
+        shot.duration = 3600.0;
+        shot.selected_take = format!("long-take-{index}");
+        shot.takes[0].id = shot.selected_take.clone();
+        shots.push(shot);
+    }
+    project.scenes = vec![project.scenes[0].clone()];
+    project.scenes[0].shots = shots;
+    project.cuts = vec![cut(
+        "long-cut",
+        std::iter::once(shot_clip("invalid-clip", "invalid-selected-take"))
+            .chain((0..11).map(|index| {
+                shot_clip(format!("long-clip-{index}"), &format!("long-shot-{index}"))
+            }))
+            .collect(),
+    )];
+    project
+}
+
+#[test]
+fn validate_projection_treats_unknown_selected_takes_as_zero_cost() {
+    let project = project_with_unknown_selected_take_and_duration_breach();
+    let issues = validate(&project);
+    assert!(issues.iter().any(|issue| {
+        issue.field == "scenes[0].shots[0].selected_take" && issue.message.contains("selected take")
+    }));
+    for field in ["story.compile", "cuts[0].compile"] {
+        assert_eq!(
+            issues
+                .iter()
+                .filter(|issue| issue.field == field && issue.message.contains("10 hours"))
+                .count(),
+            1,
+            "issues: {issues:?}"
+        );
+    }
+}
+
+#[test]
+fn validate_projected_compile_issues_are_not_duplicated() {
+    let mut project = fixture();
+    project.scenes[0].shots[0].duration = 3600.0;
+    project.cuts = vec![cut(
+        "duplicate-check",
+        (0..11)
+            .map(|index| shot_clip(format!("long-{index}"), "shot-1"))
+            .chain(std::iter::once(shot_clip("missing", "no-such-shot")))
+            .collect(),
+    )];
+    let issues = validate(&project);
+    assert_eq!(
+        issues
+            .iter()
+            .filter(|issue| {
+                issue.field == "cuts[0].compile" && issue.message.contains("10 hours")
+            })
+            .count(),
+        1,
         "issues: {issues:?}"
     );
 }
