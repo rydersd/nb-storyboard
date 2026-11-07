@@ -727,3 +727,22 @@ fn compile_rounds_shot_duration_to_nearest_frame() {
     project.scenes[0].shots[0].duration = 1.5 / 24.0;
     assert_eq!(compile_story(&project).unwrap().frames, 2);
 }
+
+#[test]
+fn compile_preflight_refuses_too_many_takes_on_a_shot() {
+    let mut project = fixture();
+    let shot = &mut project.scenes[0].shots[0];
+    let template = shot.takes[0].clone();
+    shot.takes = (0..101)
+        .map(|index| {
+            let mut take = template.clone();
+            take.id = format!("take-many-{index}");
+            take
+        })
+        .collect();
+    shot.selected_take = "take-many-0".into();
+    assert!(matches!(
+        compile_story(&project),
+        Err(CompileError::Limit { ref field, .. }) if field.ends_with(".takes")
+    ));
+}
