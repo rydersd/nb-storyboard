@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::{Clip, ClipSource, Project};
 
@@ -11,11 +12,22 @@ use std::cell::Cell;
 #[cfg(test)]
 thread_local! {
     static ANALYSIS_STEPS: Cell<usize> = const { Cell::new(0) };
+    static ANALYSIS_STEP_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
 fn analysis_step() {
-    ANALYSIS_STEPS.with(|steps| steps.set(steps.get().saturating_add(1)));
+    ANALYSIS_STEPS.with(|steps| {
+        let next = steps.get().saturating_add(1);
+        steps.set(next);
+        ANALYSIS_STEP_LIMIT.with(|limit| {
+            assert!(
+                limit.get().is_none_or(|maximum| next <= maximum),
+                "cut analysis exceeded the test step limit of {:?}",
+                limit.get()
+            );
+        });
+    });
 }
 
 #[cfg(not(test))]
@@ -31,9 +43,29 @@ fn analysis_steps() -> usize {
     ANALYSIS_STEPS.with(Cell::get)
 }
 
+#[cfg(test)]
+struct AnalysisStepGuard;
+
+#[cfg(test)]
+impl Drop for AnalysisStepGuard {
+    fn drop(&mut self) {
+        ANALYSIS_STEP_LIMIT.with(|limit| limit.set(None));
+    }
+}
+
+#[cfg(test)]
+fn limit_analysis_steps(maximum: usize) -> AnalysisStepGuard {
+    ANALYSIS_STEP_LIMIT.with(|limit| limit.set(Some(maximum)));
+    AnalysisStepGuard
+}
+
 pub const MAX_CUT_NESTING: usize = 20;
 pub const MAX_COMPILED_ITEMS: usize = 10_000;
 pub const MAX_COMPILE_WARNINGS: usize = 256;
+pub(crate) const MAX_SCENES: usize = 500;
+pub(crate) const MAX_SHOTS: usize = 2_000;
+pub(crate) const MAX_CUTS: usize = 100;
+pub(crate) const MAX_CLIPS_PER_CUT: usize = 1_000;
 const MAX_SEQUENCE_SECONDS: u64 = 10 * 60 * 60;
 
 /// One contiguous interval of a shot in a compiled sequence. `end` is exclusive.
@@ -110,7 +142,9 @@ impl std::error::Error for CompileError {}
 
 /// Compiles scenes and shots in document order using each shot's selected take.
 pub fn compile_story(project: &Project) -> Result<Compiled, CompileError> {
+    check_count_limits(project)?;
     preflight_story(project)?;
+    let index = ProjectIndex::new(project);
     let context = CompileContext::new(project);
     let mut sequence = Sequence::empty();
     for scene in &project.scenes {
@@ -118,7 +152,7 @@ pub fn compile_story(project: &Project) -> Result<Compiled, CompileError> {
             append_sequence(
                 project,
                 &mut sequence,
-                shot_sequence(project, &shot.id, None)?,
+                shot_sequence(project, &index, &shot.id, None)?,
                 "story",
             )?;
         }
@@ -128,11 +162,97 @@ pub fn compile_story(project: &Project) -> Result<Compiled, CompileError> {
 
 /// Compiles a named cut, expanding nested cuts in place.
 pub fn compile_cut(project: &Project, cut: &str) -> Result<Compiled, CompileError> {
-    let analysis = analyze_cuts(project);
-    analysis.check(cut)?;
+    check_count_limits(project)?;
+    let index = ProjectIndex::new(project);
+    let analysis = analyze_cuts_with_index(project, &index);
+    let cut_index = index
+        .cut_index(cut)
+        .ok_or_else(|| CompileError::UnknownCut { cut: cut.into() })?;
+    analysis.check_index(cut_index)?;
     let mut context = CompileContext::new(project);
-    let sequence = cut_sequence(project, &mut context, cut)?;
+    let sequence = cut_sequence(project, &index, &mut context, cut)?;
     Ok(context.finish(sequence))
+}
+
+const MAX_TAKES_PER_SHOT: usize = 100;
+
+pub(crate) fn check_count_limits(project: &Project) -> Result<(), CompileError> {
+    if project.cuts.len() > MAX_CUTS {
+        return Err(count_limit("cuts", MAX_CUTS));
+    }
+    if let Some((index, _)) = project
+        .cuts
+        .iter()
+        .enumerate()
+        .find(|(_, cut)| cut.clips.len() > MAX_CLIPS_PER_CUT)
+    {
+        return Err(count_limit(
+            format!("cuts[{index}].clips"),
+            MAX_CLIPS_PER_CUT,
+        ));
+    }
+    let shots = project.scenes.iter().fold(0usize, |total, scene| {
+        total.saturating_add(scene.shots.len())
+    });
+    if shots > MAX_SHOTS {
+        return Err(count_limit("shots", MAX_SHOTS));
+    }
+    if project.scenes.len() > MAX_SCENES {
+        return Err(count_limit("scenes", MAX_SCENES));
+    }
+    for (scene_index, scene) in project.scenes.iter().enumerate() {
+        for (shot_index, shot) in scene.shots.iter().enumerate() {
+            if shot.takes.len() > MAX_TAKES_PER_SHOT {
+                return Err(count_limit(
+                    format!("scenes[{scene_index}].shots[{shot_index}].takes"),
+                    MAX_TAKES_PER_SHOT,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn count_limit(field: impl Into<String>, maximum: usize) -> CompileError {
+    CompileError::Limit {
+        field: field.into(),
+        message: format!("at most {maximum} items are allowed"),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectIndex {
+    cuts: HashMap<String, usize>,
+    shots: HashMap<String, (usize, usize)>,
+}
+
+impl ProjectIndex {
+    pub(crate) fn new(project: &Project) -> Self {
+        let mut cuts = HashMap::with_capacity(project.cuts.len());
+        for (index, cut) in project.cuts.iter().enumerate() {
+            cuts.entry(cut.id.clone()).or_insert(index);
+        }
+        let shot_count = project.scenes.iter().map(|scene| scene.shots.len()).sum();
+        let mut shots = HashMap::with_capacity(shot_count);
+        for (scene_index, scene) in project.scenes.iter().enumerate() {
+            for (shot_index, shot) in scene.shots.iter().enumerate() {
+                shots
+                    .entry(shot.id.clone())
+                    .or_insert((scene_index, shot_index));
+            }
+        }
+        Self { cuts, shots }
+    }
+
+    pub(crate) fn shot<'a>(&self, project: &'a Project, id: &str) -> Option<&'a crate::Shot> {
+        self.shots
+            .get(id)
+            .map(|&(scene, shot)| &project.scenes[scene].shots[shot])
+    }
+
+    fn cut_index(&self, id: &str) -> Option<usize> {
+        self.cuts.get(id).copied()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +262,9 @@ struct CutMetrics {
     items: usize,
 }
 
+type SharedCycle = Arc<Vec<String>>;
+type CutPostorder = (Vec<usize>, Vec<Option<SharedCycle>>);
+
 /// Structural metrics for every cut, shared by compilation and validation.
 ///
 /// The graph walk is deliberately iterative: invalid input must not consume the test
@@ -150,46 +273,72 @@ struct CutMetrics {
 /// arithmetic.
 #[derive(Clone, Debug)]
 pub(crate) struct CutAnalysis {
-    indices: HashMap<String, usize>,
-    results: Vec<Result<CutMetrics, CompileError>>,
+    results: Vec<Result<CutMetrics, SharedCompileError>>,
+}
+
+#[derive(Clone, Debug)]
+enum SharedCompileError {
+    Cycle(SharedCycle),
+    Other(CompileError),
+}
+
+impl SharedCompileError {
+    fn to_compile_error(&self) -> CompileError {
+        match self {
+            Self::Cycle(cuts) => CompileError::Cycle {
+                cuts: cuts.as_ref().clone(),
+            },
+            Self::Other(error) => error.clone(),
+        }
+    }
 }
 
 impl CutAnalysis {
-    pub(crate) fn check(&self, cut: &str) -> Result<(), CompileError> {
-        let Some(&index) = self.indices.get(cut) else {
-            return Err(CompileError::UnknownCut { cut: cut.into() });
-        };
-        self.results[index]
-            .as_ref()
-            .map(|_| ())
-            .map_err(Clone::clone)
-    }
-
     pub(crate) fn check_index(&self, index: usize) -> Result<(), CompileError> {
         self.results[index]
             .as_ref()
             .map(|_| ())
-            .map_err(Clone::clone)
+            .map_err(SharedCompileError::to_compile_error)
+    }
+
+    pub(crate) fn validation_errors(&self) -> Vec<(usize, CompileError)> {
+        let mut seen_cycles = HashSet::new();
+        let mut errors = Vec::new();
+        for (index, result) in self.results.iter().enumerate() {
+            let Err(error) = result else {
+                continue;
+            };
+            if let SharedCompileError::Cycle(cycle) = error {
+                let identity = Arc::as_ptr(cycle) as usize;
+                if !seen_cycles.insert(identity) {
+                    continue;
+                }
+            }
+            errors.push((index, error.to_compile_error()));
+        }
+        errors
     }
 }
 
 /// Analyzes all cuts in one iterative, memoized pass before any sequence is expanded.
+#[cfg(test)]
 pub(crate) fn analyze_cuts(project: &Project) -> CutAnalysis {
-    let mut indices = HashMap::new();
-    for (index, cut) in project.cuts.iter().enumerate() {
-        indices.entry(cut.id.clone()).or_insert(index);
-    }
-    let mut shots = HashMap::new();
-    for shot in project.scenes.iter().flat_map(|scene| &scene.shots) {
-        shots.entry(shot.id.as_str()).or_insert(shot);
-    }
-    let (order, cycles) = all_cut_postorder(project, &indices);
-    let mut results: Vec<Option<Result<CutMetrics, CompileError>>> = vec![None; project.cuts.len()];
+    let index = ProjectIndex::new(project);
+    analyze_cuts_with_index(project, &index)
+}
 
-    for index in order {
+pub(crate) fn analyze_cuts_with_index(
+    project: &Project,
+    project_index: &ProjectIndex,
+) -> CutAnalysis {
+    let (order, cycles) = all_cut_postorder(project, &project_index.cuts);
+    let mut results: Vec<Option<Result<CutMetrics, SharedCompileError>>> =
+        vec![None; project.cuts.len()];
+
+    for cut_index in order {
         analysis_step();
-        if let Some(cuts) = &cycles[index] {
-            results[index] = Some(Err(CompileError::Cycle { cuts: cuts.clone() }));
+        if let Some(cuts) = &cycles[cut_index] {
+            results[cut_index] = Some(Err(SharedCompileError::Cycle(Arc::clone(cuts))));
             continue;
         }
         let mut metrics = CutMetrics {
@@ -198,13 +347,14 @@ pub(crate) fn analyze_cuts(project: &Project) -> CutAnalysis {
             items: 0,
         };
         let mut error = None;
-        for clip in &project.cuts[index].clips {
+        for clip in &project.cuts[cut_index].clips {
             analysis_step();
             let source = match &clip.source {
                 ClipSource::Shot(source) => {
-                    shot_duration(project, &shots, &source.shot, source.take.as_deref())
+                    shot_duration(project, project_index, &source.shot, source.take.as_deref())
+                        .map_err(SharedCompileError::Other)
                 }
-                ClipSource::Cut(source) => match indices.get(&source.cut) {
+                ClipSource::Cut(source) => match project_index.cuts.get(&source.cut) {
                     Some(&child) => match results[child]
                         .as_ref()
                         .expect("postorder measures nested cuts before their parent")
@@ -229,21 +379,25 @@ pub(crate) fn analyze_cuts(project: &Project) -> CutAnalysis {
                 }
             }
         }
-        results[index] = Some(match error {
+        results[cut_index] = Some(match error {
             Some(error) => Err(error),
-            None if metrics.height > MAX_CUT_NESTING => Err(nesting_limit()),
-            None if metrics.items > MAX_COMPILED_ITEMS => Err(item_limit()),
+            None if metrics.height > MAX_CUT_NESTING => {
+                Err(SharedCompileError::Other(nesting_limit()))
+            }
+            None if metrics.items > MAX_COMPILED_ITEMS => {
+                Err(SharedCompileError::Other(item_limit()))
+            }
             None => ensure_sequence_duration(
                 project,
                 metrics.duration,
-                &format!("cut {}", project.cuts[index].id),
+                &format!("cut {}", project.cuts[cut_index].id),
             )
-            .map(|()| metrics),
+            .map(|()| metrics)
+            .map_err(SharedCompileError::Other),
         });
     }
 
     CutAnalysis {
-        indices,
         results: results
             .into_iter()
             .map(|result| result.expect("every cut is visited by the all-cut traversal"))
@@ -251,7 +405,7 @@ pub(crate) fn analyze_cuts(project: &Project) -> CutAnalysis {
     }
 }
 
-fn preflight_story(project: &Project) -> Result<(), CompileError> {
+pub(crate) fn preflight_story(project: &Project) -> Result<(), CompileError> {
     let mut items = 0usize;
     let mut duration = 0u64;
     for shot in project.scenes.iter().flat_map(|scene| &scene.shots) {
@@ -275,10 +429,7 @@ fn preflight_story(project: &Project) -> Result<(), CompileError> {
     ensure_sequence_duration(project, duration, "story")
 }
 
-fn all_cut_postorder(
-    project: &Project,
-    indices: &HashMap<String, usize>,
-) -> (Vec<usize>, Vec<Option<Vec<String>>>) {
+fn all_cut_postorder(project: &Project, indices: &HashMap<String, usize>) -> CutPostorder {
     #[derive(Clone, Copy)]
     struct Frame {
         cut: usize,
@@ -342,9 +493,10 @@ fn all_cut_postorder(
                         .map(|index| project.cuts[*index].id.clone())
                         .collect::<Vec<_>>();
                     cycle.push(project.cuts[child].id.clone());
+                    let cycle = Arc::new(cycle);
                     for &member in &active[start..] {
                         if cycles[member].is_none() {
-                            cycles[member] = Some(cycle.clone());
+                            cycles[member] = Some(Arc::clone(&cycle));
                         }
                     }
                 }
@@ -358,11 +510,11 @@ fn all_cut_postorder(
 
 fn shot_duration(
     project: &Project,
-    shots: &HashMap<&str, &crate::Shot>,
+    index: &ProjectIndex,
     shot_id: &str,
     requested_take: Option<&str>,
 ) -> Result<Option<(usize, u64, usize)>, CompileError> {
-    let Some(shot) = shots.get(shot_id) else {
+    let Some(shot) = index.shot(project, shot_id) else {
         return Ok(None);
     };
     let take = requested_take.unwrap_or(&shot.selected_take);
@@ -541,21 +693,22 @@ struct CutClipKey {
 
 fn cut_sequence(
     project: &Project,
+    index: &ProjectIndex,
     context: &mut CompileContext,
     cut_id: &str,
 ) -> Result<Sequence, CompileError> {
     if let Some(sequence) = context.cache.get(cut_id) {
         return Ok(sequence.clone());
     }
-    let cut = project
+    let cut = index
         .cuts
-        .iter()
-        .find(|candidate| candidate.id == cut_id)
+        .get(cut_id)
+        .map(|&cut_index| &project.cuts[cut_index])
         .ok_or_else(|| CompileError::UnknownCut { cut: cut_id.into() })?;
     let result = (|| {
         let mut sequence = Sequence::empty();
         for clip in &cut.clips {
-            let source = clip_sequence(project, context, clip)?;
+            let source = clip_sequence(project, index, context, clip)?;
             append_sequence(project, &mut sequence, source, &format!("cut {cut_id}"))?;
         }
         Ok(sequence)
@@ -568,6 +721,7 @@ fn cut_sequence(
 
 fn clip_sequence(
     project: &Project,
+    index: &ProjectIndex,
     context: &mut CompileContext,
     clip: &Clip,
 ) -> Result<Sequence, CompileError> {
@@ -575,10 +729,10 @@ fn clip_sequence(
         ClipSource::Shot(source) => prepare_clip(
             project,
             context,
-            shot_sequence(project, &source.shot, source.take.as_deref())?,
+            shot_sequence(project, index, &source.shot, source.take.as_deref())?,
             clip,
         )?,
-        ClipSource::Cut(source) => prepare_cut_clip(project, context, source, clip)?,
+        ClipSource::Cut(source) => prepare_cut_clip(project, index, context, source, clip)?,
     };
     for item in &mut source.items {
         item.clip = Some(clip.id.clone());
@@ -588,6 +742,7 @@ fn clip_sequence(
 
 fn prepare_cut_clip(
     project: &Project,
+    index: &ProjectIndex,
     context: &mut CompileContext,
     source: &crate::CutSource,
     clip: &Clip,
@@ -602,7 +757,7 @@ fn prepare_cut_clip(
         warn_clip_adjustments(context, clip, prepared.source_duration);
         return Ok(prepared.sequence.clone());
     }
-    let source = cut_sequence(project, context, &source.cut)?;
+    let source = cut_sequence(project, index, context, &source.cut)?;
     let source_duration = source.duration;
     let sequence = prepare_clip(project, context, source, clip)?;
     context.clipped_cache.insert(
@@ -661,14 +816,12 @@ fn warn_clip_adjustments(context: &mut CompileContext, clip: &Clip, source_durat
 
 fn shot_sequence(
     project: &Project,
+    index: &ProjectIndex,
     shot_id: &str,
     requested_take: Option<&str>,
 ) -> Result<Sequence, CompileError> {
-    let shot = project
-        .scenes
-        .iter()
-        .flat_map(|scene| &scene.shots)
-        .find(|candidate| candidate.id == shot_id)
+    let shot = index
+        .shot(project, shot_id)
         .ok_or_else(|| CompileError::UnknownShot {
             shot: shot_id.into(),
         })?;
@@ -865,6 +1018,194 @@ mod tests {
         }
     }
 
+    fn replace_shots(project: &mut Project, count: usize) {
+        let template = project.scenes[0].shots[0].clone();
+        project.scenes.truncate(1);
+        project.scenes[0].shots = (0..count)
+            .map(|index| {
+                let mut shot = template.clone();
+                shot.id = format!("bulk-shot-{index}");
+                shot.selected_take = format!("bulk-take-{index}");
+                shot.takes.truncate(1);
+                shot.takes[0].id = shot.selected_take.clone();
+                shot
+            })
+            .collect();
+    }
+
+    #[test]
+    fn ten_thousand_cut_cycle_is_rejected_before_analysis() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        project.cuts = (0..10_000)
+            .map(|index| {
+                let next = (index + 1) % 10_000;
+                Cut {
+                    id: format!("cycle-{index}"),
+                    name: String::new(),
+                    clips: vec![cut_clip(
+                        format!("cycle-clip-{index}"),
+                        format!("cycle-{next}"),
+                    )],
+                    extra: ExtraFields::default(),
+                }
+            })
+            .collect();
+
+        reset_analysis_steps();
+        let _guard = limit_analysis_steps(0);
+        assert!(matches!(
+            compile_cut(&project, "cycle-0"),
+            Err(CompileError::Limit { ref field, .. }) if field == "cuts"
+        ));
+        assert_eq!(analysis_steps(), 0);
+    }
+
+    #[test]
+    fn one_hundred_thousand_clips_are_rejected_before_analysis() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        project.cuts = vec![Cut {
+            id: "clip-limit".into(),
+            name: String::new(),
+            clips: (0..100_000)
+                .map(|index| cut_clip(format!("bulk-clip-{index}"), format!("target-{index}")))
+                .collect(),
+            extra: ExtraFields::default(),
+        }];
+
+        reset_analysis_steps();
+        let _guard = limit_analysis_steps(0);
+        assert!(matches!(
+            compile_cut(&project, "clip-limit"),
+            Err(CompileError::Limit { ref field, .. }) if field == "cuts[0].clips"
+        ));
+        assert_eq!(analysis_steps(), 0);
+    }
+
+    #[test]
+    fn ten_thousand_clips_over_fifty_thousand_shots_are_rejected_before_analysis() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        replace_shots(&mut project, 50_000);
+        project.cuts = (0..10)
+            .map(|cut_index| Cut {
+                id: format!("bulk-cut-{cut_index}"),
+                name: String::new(),
+                clips: (0..1000)
+                    .map(|clip_index| {
+                        let index = cut_index * 1000 + clip_index;
+                        shot_clip(format!("bulk-clip-{index}"))
+                    })
+                    .collect(),
+                extra: ExtraFields::default(),
+            })
+            .collect();
+
+        reset_analysis_steps();
+        let _guard = limit_analysis_steps(0);
+        assert!(matches!(
+            compile_cut(&project, "bulk-cut-0"),
+            Err(CompileError::Limit { ref field, .. }) if field == "shots"
+        ));
+        assert_eq!(analysis_steps(), 0);
+    }
+
+    #[test]
+    fn validate_rejects_thirty_thousand_cut_chain_without_analysis() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        project.cuts = (0..30_000)
+            .map(|index| Cut {
+                id: format!("validate-chain-{index}"),
+                name: String::new(),
+                clips: vec![cut_clip(
+                    format!("validate-chain-clip-{index}"),
+                    format!("validate-chain-{}", (index + 1) % 30_000),
+                )],
+                extra: ExtraFields::default(),
+            })
+            .collect();
+
+        reset_analysis_steps();
+        let _guard = limit_analysis_steps(0);
+        let issues = crate::validate(&project);
+        assert!(issues.iter().any(|issue| issue.field == "cuts"));
+        assert_eq!(analysis_steps(), 0);
+    }
+
+    #[test]
+    fn one_hundred_cut_cycle_shares_one_report() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        project.cuts = (0..100)
+            .map(|index| Cut {
+                id: format!("shared-cycle-{index}"),
+                name: String::new(),
+                clips: vec![cut_clip(
+                    format!("shared-cycle-clip-{index}"),
+                    format!("shared-cycle-{}", (index + 1) % 100),
+                )],
+                extra: ExtraFields::default(),
+            })
+            .collect();
+        let indices = project
+            .cuts
+            .iter()
+            .enumerate()
+            .map(|(index, cut)| (cut.id.clone(), index))
+            .collect();
+
+        let (_, cycles) = all_cut_postorder(&project, &indices);
+        let first = cycles[0].as_ref().expect("cycle report").as_ptr();
+        assert!(cycles.iter().all(|cycle| {
+            cycle
+                .as_ref()
+                .is_some_and(|report| report.as_ptr() == first)
+        }));
+
+        let issues = crate::validate(&project);
+        assert_eq!(
+            issues
+                .iter()
+                .filter(|issue| issue.message.contains("cut cycle"))
+                .count(),
+            1,
+            "one cycle must produce one validation issue: {issues:?}"
+        );
+    }
+
+    #[test]
+    fn one_hundred_cuts_of_one_thousand_clips_analyze_once() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        project.cuts = (0..100)
+            .map(|cut_index| Cut {
+                id: format!("legal-cut-{cut_index}"),
+                name: String::new(),
+                clips: (0..1000)
+                    .map(|clip_index| shot_clip(format!("legal-clip-{cut_index}-{clip_index}")))
+                    .collect(),
+                extra: ExtraFields::default(),
+            })
+            .collect();
+
+        reset_analysis_steps();
+        let analysis = analyze_cuts(&project);
+        assert!((0..100).all(|index| analysis.check_index(index).is_ok()));
+        assert!(
+            analysis_steps() <= 200_200,
+            "analysis took {} steps",
+            analysis_steps()
+        );
+    }
+
     #[test]
     fn cut_analysis_steps_are_linear_for_a_thirty_thousand_cut_chain() {
         let mut project: Project =
@@ -886,7 +1227,7 @@ mod tests {
         reset_analysis_steps();
         let analysis = analyze_cuts(&project);
         assert!(matches!(
-            analysis.check("chain-0"),
+            analysis.check_index(0),
             Err(CompileError::Limit { ref field, .. }) if field == "nesting depth"
         ));
         let nodes = project.cuts.len();
