@@ -154,6 +154,15 @@ fn read_cached(dir: &Path, size: u64, modified: &str) -> Result<Option<IndexEntr
     {
         return Ok(None);
     }
+    if let Some(thumbnail) = &cached.entry.thumbnail {
+        let thumbnail = dir.join(thumbnail);
+        match thumbnail.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StoreError::Io(error)),
+        }
+    }
     Ok(Some(cached.entry))
 }
 fn write_cached(

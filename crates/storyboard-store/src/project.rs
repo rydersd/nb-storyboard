@@ -136,8 +136,8 @@ fn commit_locked(
 ) -> Result<CommitRecord, CommitError> {
     let (project, old_bytes) = read_project(dir).map_err(CommitError::Store)?;
     let current_version = version_of(&old_bytes);
-    let records =
-        synchronize_external_edit(dir, &project, &current_version).map_err(CommitError::Store)?;
+    let records = synchronize_external_edit(dir, &project, &old_bytes, &current_version)
+        .map_err(CommitError::Store)?;
 
     // Applying before the rebase decision deliberately surfaces a real bad op before a stale-base conflict.
     let mut candidate = project.clone();
@@ -173,13 +173,8 @@ fn commit_locked(
                 intervening: records.iter().map(CommitSummary::from).collect(),
             });
         }
-        let undone: BTreeSet<_> = records
-            .iter()
-            .filter_map(|record| record.undoes.clone())
-            .collect();
         let theirs: Vec<_> = records
             .iter()
-            .filter(|record| record.undoes.is_none() && !undone.contains(&record.version))
             .flat_map(|record| record.footprints.iter().cloned())
             .collect();
         let conflict_ours: Vec<_> = ours
@@ -241,20 +236,25 @@ pub fn undo(
     let _lock = ProjectLock::acquire(dir).map_err(StoreError::from)?;
     repair_log_tail_for_dir(dir).map_err(CommitError::Store)?;
     recover_pending_commit(dir).map_err(CommitError::Store)?;
-    let records = read_records(dir).map_err(CommitError::Store)?;
+    let (project, project_bytes) = read_project(dir).map_err(CommitError::Store)?;
+    let mut current_version = version_of(&project_bytes);
+    let records = synchronize_external_edit(dir, &project, &project_bytes, &current_version)
+        .map_err(CommitError::Store)?;
     let already_undone: BTreeSet<_> = records
         .iter()
         .filter_map(|record| record.undoes.clone())
         .collect();
     let selected: Vec<_> = records
         .iter()
+        .enumerate()
         .rev()
-        .filter(|record| {
+        .filter(|(_, record)| {
             !record.external
                 && record.undoes.is_none()
                 && !already_undone.contains(&record.version)
                 && record.author == author
         })
+        .map(|(index, _)| index)
         .take(steps)
         .collect();
     if selected.len() != steps {
@@ -264,30 +264,69 @@ pub fn undo(
             intervening: Vec::new(),
         });
     }
-    let base = selected[0].version.clone();
-    let undoes = selected[0].version.clone();
-    let footprints = selected
-        .iter()
-        .flat_map(|record| record.footprints.iter().cloned())
-        .collect();
-    let ops = selected
-        .iter()
-        .flat_map(|record| record.inverses.clone())
-        .collect();
-    commit_locked(
-        dir,
-        &base,
-        ops,
-        author,
-        Some(format!("undo {steps} commit(s)")),
-        Some(footprints),
-        Some(undoes),
-    )
+    let selected_positions: BTreeSet<_> = selected.iter().copied().collect();
+    for &position in &selected {
+        let mut later_positions: Vec<_> = (position + 1..records.len())
+            .filter(|index| !selected_positions.contains(index))
+            .collect();
+        let mut cancelled = BTreeSet::new();
+        for &undo_index in &later_positions {
+            let Some(undone_version) = records[undo_index].undoes.as_deref() else {
+                continue;
+            };
+            if let Some(original_index) = later_positions.iter().rev().copied().find(|index| {
+                *index < undo_index
+                    && records[*index].undoes.is_none()
+                    && !records[*index].external
+                    && records[*index].version == undone_version
+            }) {
+                cancelled.insert(original_index);
+                cancelled.insert(undo_index);
+            }
+        }
+        later_positions.retain(|index| !cancelled.contains(index));
+
+        let target = &records[position];
+        let later_footprints: Vec<_> = later_positions
+            .iter()
+            .map(|index| &records[*index])
+            .flat_map(|record| record.footprints.iter().cloned())
+            .collect();
+        if !disjoint(&target.footprints, &later_footprints) {
+            return Err(CommitError::Conflict {
+                current_version: version_of(&read_project(dir).map_err(CommitError::Store)?.1),
+                reason: "undo footprint overlaps a later commit".into(),
+                intervening: later_positions
+                    .iter()
+                    .map(|index| &records[*index])
+                    .map(CommitSummary::from)
+                    .collect(),
+            });
+        }
+    }
+
+    let mut result = None;
+    for (index, &position) in selected.iter().enumerate() {
+        let target = &records[position];
+        let record = commit_locked(
+            dir,
+            &current_version,
+            target.inverses.clone(),
+            author.clone(),
+            Some(format!("undo {} of {steps} commit(s)", index + 1)),
+            Some(target.footprints.clone()),
+            Some(target.version.clone()),
+        )?;
+        current_version = record.version.clone();
+        result = Some(record);
+    }
+    Ok(result.expect("steps is nonzero and selected has that many records"))
 }
 
 fn synchronize_external_edit(
     dir: &Path,
     actual: &Project,
+    actual_bytes: &[u8],
     current_version: &str,
 ) -> Result<Vec<CommitRecord>, StoreError> {
     let mut records = read_records(dir)?;
@@ -297,8 +336,9 @@ fn synchronize_external_edit(
     if last.version == current_version {
         return Ok(records);
     }
-    let expected = expected_after_last_record(dir, last).unwrap_or_else(|| actual.clone());
-    let footprints = external_footprints(&expected, actual);
+    let footprints = expected_after_last_record(dir, last)
+        .map(|expected| external_footprints(&expected, actual))
+        .unwrap_or_else(|| vec!["project".into()]);
     let record = CommitRecord {
         version: current_version.into(),
         parent: last.version.clone(),
@@ -313,6 +353,10 @@ fn synchronize_external_edit(
         external: true,
         undoes: None,
     };
+    let baseline = dir
+        .join("history")
+        .join(format!("archive-{current_version}.json"));
+    write_archive(&baseline, actual_bytes, current_version)?;
     append_record(dir, &record)?;
     records.push(record);
     Ok(records)
@@ -589,6 +633,14 @@ fn summary_for(intervening: &[CommitRecord]) -> String {
 }
 
 fn expected_after_last_record(dir: &Path, record: &CommitRecord) -> Option<Project> {
+    if record.external {
+        let bytes = fs::read(
+            dir.join("history")
+                .join(format!("archive-{}.json", record.version)),
+        )
+        .ok()?;
+        return serde_json::from_slice(&bytes).ok();
+    }
     let bytes = fs::read(
         dir.join("history")
             .join(format!("archive-{}.json", record.parent)),

@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 /// Returns whether two footprint names could write the same stored value.
 /// A value itself and any of its descendants overlap; siblings do not.
 pub fn overlaps(left: &str, right: &str) -> bool {
-    left == right
+    left == "project"
+        || right == "project"
+        || left == right
         || left
             .strip_prefix(right)
             .is_some_and(|suffix| suffix.starts_with('/'))

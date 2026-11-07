@@ -53,12 +53,7 @@ fn update_shot(shot: &str, title: &str) -> Op {
     }
 }
 
-fn commit_one(
-    dir: &Path,
-    base: &str,
-    op: Op,
-    author: Author,
-) -> storyboard_store::CommitRecord {
+fn commit_one(dir: &Path, base: &str, op: Op, author: Author) -> storyboard_store::CommitRecord {
     commit(dir, base, vec![op], author, None).expect("commit")
 }
 
@@ -164,13 +159,11 @@ fn multi_step_undo_conflicts_with_an_intervening_overlapping_commit() {
         agent("alice"),
     );
 
-    let result = undo(
-        directory.path(),
-        &alice_scene.version,
-        agent("alice"),
-        2,
+    let result = undo(directory.path(), &alice_scene.version, agent("alice"), 2);
+    assert!(
+        matches!(result, Err(CommitError::Conflict { .. })),
+        "{result:?}"
     );
-    assert!(matches!(result, Err(CommitError::Conflict { .. })), "{result:?}");
     let project = open(directory.path()).expect("open").project;
     assert_eq!(project.scenes[0].shots[0].title, "bob");
     assert!(project.scenes.iter().any(|scene| scene.id == "alice-scene"));
@@ -234,7 +227,10 @@ fn stale_commit_conflicts_with_an_intervening_undo_record() {
         agent("alice"),
         None,
     );
-    assert!(matches!(stale, Err(CommitError::Conflict { .. })), "{stale:?}");
+    assert!(
+        matches!(stale, Err(CommitError::Conflict { .. })),
+        "{stale:?}"
+    );
     assert_eq!(
         open(directory.path()).expect("open").project.scenes[0].shots[0].title,
         "shot-1",
