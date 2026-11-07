@@ -222,6 +222,22 @@ fn compile_enforces_depth_item_and_duration_limits() {
 }
 
 #[test]
+fn compile_story_refuses_more_than_ten_thousand_items() {
+    let mut project = fixture();
+    let shot = project.scenes[0].shots[0].clone();
+    project.scenes.truncate(1);
+    project.scenes[0].shots = vec![shot; 10_001];
+
+    assert!(matches!(
+        compile_story(&project),
+        Err(CompileError::Limit { ref field, .. }) if field == "compiled items"
+    ));
+    assert!(validate(&project).iter().any(|issue| {
+        issue.field == "story.compile" && issue.message.contains("10000 compiled items")
+    }));
+}
+
+#[test]
 fn compile_extreme_timing_values_are_safe() {
     let mut project = fixture();
     let clip = &mut project.cuts[1].clips[0];
@@ -518,7 +534,7 @@ fn validate_collects_duration_limit_after_unknown_reference() {
 
 #[test]
 fn compile_warnings_are_deduped_and_bounded() {
-    let mut project = trimmed_nested_cuts(3, 300);
+    let mut project = wide_cut(10);
     for cut in &mut project.cuts {
         for clip in &mut cut.clips {
             clip.out_frame = None;

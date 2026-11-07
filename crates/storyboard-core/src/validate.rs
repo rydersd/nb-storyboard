@@ -2,9 +2,10 @@ use std::collections::HashSet;
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use crate::compile::analyze_cuts;
 use crate::{
-    Author, ClipSource, CompileError, Layer, Pin, Project, compile_cut, compile_story,
-    ids::is_valid_id, parse_color,
+    Author, ClipSource, CompileError, Layer, Pin, Project, compile_story, ids::is_valid_id,
+    parse_color,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,76 +371,20 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
 
 fn validate_compile_limits(project: &Project, issues: &mut Vec<ValidationIssue>) {
     compile_limit_issue(issues, "story", compile_story(project));
-    for (index, cut) in project.cuts.iter().enumerate() {
+    let analysis = analyze_cuts(project);
+    for (index, _) in project.cuts.iter().enumerate() {
         compile_limit_issue(
             issues,
             &format!("cuts[{index}]"),
-            compile_cut(project, &cut.id),
+            analysis.check_index(index),
         );
     }
-
-    // Reference issues are reported above, but must not conceal independent sequence limits.
-    // Each projection makes only an unresolved reference zero-cost for the sequence that uses it.
-    let story_reference_safe = without_invalid_story_references(project);
-    if story_reference_safe != *project {
-        compile_limit_issue(issues, "story", compile_story(&story_reference_safe));
-    }
-    let clip_reference_safe = without_invalid_clip_references(project);
-    if clip_reference_safe != *project {
-        for (index, cut) in clip_reference_safe.cuts.iter().enumerate() {
-            compile_limit_issue(
-                issues,
-                &format!("cuts[{index}]"),
-                compile_cut(&clip_reference_safe, &cut.id),
-            );
-        }
-    }
 }
 
-fn without_invalid_story_references(project: &Project) -> Project {
-    let mut projected = project.clone();
-    for scene in &mut projected.scenes {
-        scene
-            .shots
-            .retain(|shot| shot.takes.iter().any(|take| take.id == shot.selected_take));
-    }
-    projected
-}
-
-fn without_invalid_clip_references(project: &Project) -> Project {
-    let mut projected = project.clone();
-    let shots: HashSet<_> = project
-        .scenes
-        .iter()
-        .flat_map(|scene| &scene.shots)
-        .map(|shot| shot.id.as_str())
-        .collect();
-    let cuts: HashSet<_> = project.cuts.iter().map(|cut| cut.id.as_str()).collect();
-    for cut in &mut projected.cuts {
-        cut.clips.retain(|clip| match &clip.source {
-            ClipSource::Shot(source) => {
-                shots.contains(source.shot.as_str())
-                    && source.take.as_ref().is_none_or(|take| {
-                        project
-                            .scenes
-                            .iter()
-                            .flat_map(|scene| &scene.shots)
-                            .find(|shot| shot.id == source.shot)
-                            .is_some_and(|shot| {
-                                shot.takes.iter().any(|candidate| candidate.id == *take)
-                            })
-                    })
-            }
-            ClipSource::Cut(source) => cuts.contains(source.cut.as_str()),
-        });
-    }
-    projected
-}
-
-fn compile_limit_issue(
+fn compile_limit_issue<T>(
     issues: &mut Vec<ValidationIssue>,
     field: &str,
-    result: Result<crate::Compiled, CompileError>,
+    result: Result<T, CompileError>,
 ) {
     if let Err(
         error @ (CompileError::Limit { .. }

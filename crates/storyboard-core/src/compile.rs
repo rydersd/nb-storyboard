@@ -5,6 +5,32 @@ use std::fmt;
 
 use crate::{Clip, ClipSource, Project};
 
+#[cfg(test)]
+use std::cell::Cell;
+
+#[cfg(test)]
+thread_local! {
+    static ANALYSIS_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn analysis_step() {
+    ANALYSIS_STEPS.with(|steps| steps.set(steps.get().saturating_add(1)));
+}
+
+#[cfg(not(test))]
+fn analysis_step() {}
+
+#[cfg(test)]
+fn reset_analysis_steps() {
+    ANALYSIS_STEPS.with(|steps| steps.set(0));
+}
+
+#[cfg(test)]
+fn analysis_steps() -> usize {
+    ANALYSIS_STEPS.with(Cell::get)
+}
+
 pub const MAX_CUT_NESTING: usize = 20;
 pub const MAX_COMPILED_ITEMS: usize = 10_000;
 pub const MAX_COMPILE_WARNINGS: usize = 256;
@@ -102,117 +128,127 @@ pub fn compile_story(project: &Project) -> Result<Compiled, CompileError> {
 
 /// Compiles a named cut, expanding nested cuts in place.
 pub fn compile_cut(project: &Project, cut: &str) -> Result<Compiled, CompileError> {
-    preflight_cut(project, cut)?;
+    let analysis = analyze_cuts(project);
+    analysis.check(cut)?;
     let mut context = CompileContext::new(project);
     let sequence = cut_sequence(project, &mut context, cut)?;
     Ok(context.finish(sequence))
 }
 
 #[derive(Clone, Debug)]
-struct PreflightClip {
-    output_start: u64,
-    content_end: u64,
-    input_start: u64,
-    source: PreflightSource,
-}
-
-#[derive(Clone, Debug)]
-enum PreflightSource {
-    Shot { duration: u64 },
-    Cut { index: usize, duration: u64 },
-    Missing,
-}
-
-impl PreflightSource {
-    fn duration(&self) -> u64 {
-        match self {
-            Self::Shot { duration } | Self::Cut { duration, .. } => *duration,
-            Self::Missing => 0,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct PreflightCut {
+struct CutMetrics {
     height: usize,
     duration: u64,
     items: usize,
-    clips: Vec<PreflightClip>,
 }
 
-/// Establishes every structural compile limit before materializing one sequence item.
+/// Structural metrics for every cut, shared by compilation and validation.
+///
 /// The graph walk is deliberately iterative: invalid input must not consume the test
-/// thread's stack merely to report its nesting limit.
-fn preflight_cut(project: &Project, root: &str) -> Result<(), CompileError> {
+/// thread's stack merely to report its nesting limit. Only a sequence whose expanded
+/// clip count is within 10000 is walked, so a walk is at most 10000 steps plus trims
+/// arithmetic.
+#[derive(Clone, Debug)]
+pub(crate) struct CutAnalysis {
+    indices: HashMap<String, usize>,
+    results: Vec<Result<CutMetrics, CompileError>>,
+}
+
+impl CutAnalysis {
+    pub(crate) fn check(&self, cut: &str) -> Result<(), CompileError> {
+        let Some(&index) = self.indices.get(cut) else {
+            return Err(CompileError::UnknownCut { cut: cut.into() });
+        };
+        self.results[index]
+            .as_ref()
+            .map(|_| ())
+            .map_err(Clone::clone)
+    }
+
+    pub(crate) fn check_index(&self, index: usize) -> Result<(), CompileError> {
+        self.results[index]
+            .as_ref()
+            .map(|_| ())
+            .map_err(Clone::clone)
+    }
+}
+
+/// Analyzes all cuts in one iterative, memoized pass before any sequence is expanded.
+pub(crate) fn analyze_cuts(project: &Project) -> CutAnalysis {
     let mut indices = HashMap::new();
     for (index, cut) in project.cuts.iter().enumerate() {
-        indices.entry(cut.id.as_str()).or_insert(index);
+        indices.entry(cut.id.clone()).or_insert(index);
     }
-    let Some(&root_index) = indices.get(root) else {
-        return Err(CompileError::UnknownCut { cut: root.into() });
-    };
+    let mut shots = HashMap::new();
+    for shot in project.scenes.iter().flat_map(|scene| &scene.shots) {
+        shots.entry(shot.id.as_str()).or_insert(shot);
+    }
+    let (order, cycles) = all_cut_postorder(project, &indices);
+    let mut results: Vec<Option<Result<CutMetrics, CompileError>>> = vec![None; project.cuts.len()];
 
-    let order = cut_postorder(project, root_index, &indices)?;
-    let mut heights = vec![0usize; project.cuts.len()];
-    for &index in &order {
-        let mut height = 1usize;
+    for index in order {
+        analysis_step();
+        if let Some(cuts) = &cycles[index] {
+            results[index] = Some(Err(CompileError::Cycle { cuts: cuts.clone() }));
+            continue;
+        }
+        let mut metrics = CutMetrics {
+            height: 1,
+            duration: 0,
+            items: 0,
+        };
+        let mut error = None;
         for clip in &project.cuts[index].clips {
-            if let ClipSource::Cut(source) = &clip.source
-                && let Some(&child) = indices.get(source.cut.as_str())
-            {
-                height = height.max(heights[child].saturating_add(1));
+            analysis_step();
+            let source = match &clip.source {
+                ClipSource::Shot(source) => {
+                    shot_duration(project, &shots, &source.shot, source.take.as_deref())
+                }
+                ClipSource::Cut(source) => match indices.get(&source.cut) {
+                    Some(&child) => match results[child]
+                        .as_ref()
+                        .expect("postorder measures nested cuts before their parent")
+                    {
+                        Ok(child) => Ok(Some((child.height, child.duration, child.items))),
+                        Err(child_error) => Err(child_error.clone()),
+                    },
+                    None => Ok(None),
+                },
+            };
+            match source {
+                Ok(Some((height, source_duration, items))) => {
+                    metrics.height = metrics.height.max(height.saturating_add(1));
+                    metrics.items = saturating_item_add(metrics.items, items);
+                    metrics.duration = metrics
+                        .duration
+                        .saturating_add(clip_duration(clip, source_duration));
+                }
+                Ok(None) => {}
+                Err(source_error) => {
+                    error.get_or_insert(source_error);
+                }
             }
         }
-        heights[index] = height;
-    }
-    if heights[root_index] > MAX_CUT_NESTING {
-        return Err(nesting_limit());
-    }
-
-    let mut cuts: Vec<Option<PreflightCut>> = vec![None; project.cuts.len()];
-    for &index in &order {
-        let mut duration = 0u64;
-        let mut items = 0usize;
-        let mut clips = Vec::with_capacity(project.cuts[index].clips.len());
-        for clip in &project.cuts[index].clips {
-            let source = preflight_source(project, clip, &indices, &cuts)?;
-            let source_duration = source.duration();
-            let requested_end = clip.out_frame.unwrap_or(source_duration);
-            let input_start = clip.in_frame.min(source_duration);
-            let mut input_end = requested_end.min(source_duration);
-            if requested_end < clip.in_frame {
-                input_end = input_start;
-            }
-            let content_end = input_end - input_start;
-            let output_duration = clip.slot.unwrap_or(content_end);
-            let visible_end = content_end.min(output_duration);
-            let clip_items =
-                count_source_items(&cuts, &source, input_start, input_start + visible_end);
-            items = saturating_item_add(items, clip_items);
-            clips.push(PreflightClip {
-                output_start: duration,
-                content_end: visible_end,
-                input_start,
-                source,
-            });
-            duration = duration.saturating_add(output_duration);
-        }
-        cuts[index] = Some(PreflightCut {
-            height: heights[index],
-            duration,
-            items,
-            clips,
+        results[index] = Some(match error {
+            Some(error) => Err(error),
+            None if metrics.height > MAX_CUT_NESTING => Err(nesting_limit()),
+            None if metrics.items > MAX_COMPILED_ITEMS => Err(item_limit()),
+            None => ensure_sequence_duration(
+                project,
+                metrics.duration,
+                &format!("cut {}", project.cuts[index].id),
+            )
+            .map(|()| metrics),
         });
     }
 
-    let root_metrics = cuts[root_index]
-        .as_ref()
-        .expect("postorder always measures the root");
-    debug_assert_eq!(root_metrics.height, heights[root_index]);
-    if root_metrics.items > MAX_COMPILED_ITEMS {
-        return Err(item_limit());
+    CutAnalysis {
+        indices,
+        results: results
+            .into_iter()
+            .map(|result| result.expect("every cut is visited by the all-cut traversal"))
+            .collect(),
     }
-    ensure_sequence_duration(project, root_metrics.duration, &format!("cut {root}"))
 }
 
 fn preflight_story(project: &Project) -> Result<(), CompileError> {
@@ -239,11 +275,10 @@ fn preflight_story(project: &Project) -> Result<(), CompileError> {
     ensure_sequence_duration(project, duration, "story")
 }
 
-fn cut_postorder(
+fn all_cut_postorder(
     project: &Project,
-    root: usize,
-    indices: &HashMap<&str, usize>,
-) -> Result<Vec<usize>, CompileError> {
+    indices: &HashMap<String, usize>,
+) -> (Vec<usize>, Vec<Option<Vec<String>>>) {
     #[derive(Clone, Copy)]
     struct Frame {
         cut: usize,
@@ -251,146 +286,108 @@ fn cut_postorder(
     }
 
     let mut states = vec![0u8; project.cuts.len()];
-    let mut stack = vec![Frame {
-        cut: root,
-        next_clip: 0,
-    }];
-    let mut active = vec![root];
+    let mut stack = Vec::new();
+    let mut active = Vec::new();
     let mut positions = HashMap::new();
-    positions.insert(root, 0usize);
     let mut order = Vec::new();
-    states[root] = 1;
+    let mut cycles = vec![None; project.cuts.len()];
 
-    while let Some(frame) = stack.last_mut() {
-        let cut = &project.cuts[frame.cut];
-        if frame.next_clip == cut.clips.len() {
-            let finished = frame.cut;
-            stack.pop();
-            active.pop();
-            positions.remove(&finished);
-            states[finished] = 2;
-            order.push(finished);
+    for root in 0..project.cuts.len() {
+        if states[root] != 0 {
             continue;
         }
-        let clip = &cut.clips[frame.next_clip];
-        frame.next_clip += 1;
-        let ClipSource::Cut(source) = &clip.source else {
-            continue;
-        };
-        let Some(&child) = indices.get(source.cut.as_str()) else {
-            continue;
-        };
-        match states[child] {
-            0 => {
-                states[child] = 1;
-                positions.insert(child, active.len());
-                active.push(child);
-                stack.push(Frame {
-                    cut: child,
-                    next_clip: 0,
-                });
+        analysis_step();
+        states[root] = 1;
+        positions.insert(root, 0usize);
+        active.push(root);
+        stack.push(Frame {
+            cut: root,
+            next_clip: 0,
+        });
+
+        while let Some(frame) = stack.last_mut() {
+            let cut = &project.cuts[frame.cut];
+            if frame.next_clip == cut.clips.len() {
+                let finished = frame.cut;
+                stack.pop();
+                active.pop();
+                positions.remove(&finished);
+                states[finished] = 2;
+                order.push(finished);
+                continue;
             }
-            1 => {
-                let start = positions[&child];
-                let mut cuts = active[start..]
-                    .iter()
-                    .map(|index| project.cuts[*index].id.clone())
-                    .collect::<Vec<_>>();
-                cuts.push(project.cuts[child].id.clone());
-                return Err(CompileError::Cycle { cuts });
+            let clip = &cut.clips[frame.next_clip];
+            frame.next_clip += 1;
+            analysis_step();
+            let ClipSource::Cut(source) = &clip.source else {
+                continue;
+            };
+            let Some(&child) = indices.get(&source.cut) else {
+                continue;
+            };
+            match states[child] {
+                0 => {
+                    states[child] = 1;
+                    positions.insert(child, active.len());
+                    active.push(child);
+                    stack.push(Frame {
+                        cut: child,
+                        next_clip: 0,
+                    });
+                }
+                1 => {
+                    let start = positions[&child];
+                    let mut cycle = active[start..]
+                        .iter()
+                        .map(|index| project.cuts[*index].id.clone())
+                        .collect::<Vec<_>>();
+                    cycle.push(project.cuts[child].id.clone());
+                    for &member in &active[start..] {
+                        if cycles[member].is_none() {
+                            cycles[member] = Some(cycle.clone());
+                        }
+                    }
+                }
+                2 => {}
+                _ => unreachable!("cut visit state is one of three values"),
             }
-            2 => {}
-            _ => unreachable!("cut visit state is one of three values"),
         }
     }
-    Ok(order)
+    (order, cycles)
 }
 
-fn preflight_source(
+fn shot_duration(
     project: &Project,
-    clip: &Clip,
-    indices: &HashMap<&str, usize>,
-    cuts: &[Option<PreflightCut>],
-) -> Result<PreflightSource, CompileError> {
-    match &clip.source {
-        ClipSource::Shot(source) => {
-            let Some(shot) = project
-                .scenes
-                .iter()
-                .flat_map(|scene| &scene.shots)
-                .find(|shot| shot.id == source.shot)
-            else {
-                return Ok(PreflightSource::Missing);
-            };
-            let take = source.take.as_deref().unwrap_or(&shot.selected_take);
-            if !shot.takes.iter().any(|candidate| candidate.id == take) {
-                return Ok(PreflightSource::Missing);
-            }
-            Ok(PreflightSource::Shot {
-                duration: duration_to_frames(
-                    project,
-                    shot.duration,
-                    &format!("shot {}.duration", shot.id),
-                )?,
-            })
-        }
-        ClipSource::Cut(source) => {
-            let Some(&index) = indices.get(source.cut.as_str()) else {
-                return Ok(PreflightSource::Missing);
-            };
-            let cut = cuts[index]
-                .as_ref()
-                .expect("postorder measures nested cuts before their parent");
-            Ok(PreflightSource::Cut {
-                index,
-                duration: cut.duration,
-            })
-        }
+    shots: &HashMap<&str, &crate::Shot>,
+    shot_id: &str,
+    requested_take: Option<&str>,
+) -> Result<Option<(usize, u64, usize)>, CompileError> {
+    let Some(shot) = shots.get(shot_id) else {
+        return Ok(None);
+    };
+    let take = requested_take.unwrap_or(&shot.selected_take);
+    if !shot.takes.iter().any(|candidate| candidate.id == take) {
+        return Ok(None);
     }
+    Ok(Some((
+        0,
+        duration_to_frames(
+            project,
+            shot.duration,
+            &format!("shot {}.duration", shot.id),
+        )?,
+        1,
+    )))
 }
 
-fn count_source_items(
-    cuts: &[Option<PreflightCut>],
-    source: &PreflightSource,
-    start: u64,
-    end: u64,
-) -> usize {
-    if start >= end {
-        return 0;
+fn clip_duration(clip: &Clip, source_duration: u64) -> u64 {
+    let requested_end = clip.out_frame.unwrap_or(source_duration);
+    let input_start = clip.in_frame.min(source_duration);
+    let mut input_end = requested_end.min(source_duration);
+    if requested_end < clip.in_frame {
+        input_end = input_start;
     }
-    match source {
-        PreflightSource::Shot { duration } => usize::from(start < *duration),
-        PreflightSource::Cut { index, .. } => count_cut_items(cuts, *index, start, end),
-        PreflightSource::Missing => 0,
-    }
-}
-
-fn count_cut_items(cuts: &[Option<PreflightCut>], index: usize, start: u64, end: u64) -> usize {
-    let cut = cuts[index]
-        .as_ref()
-        .expect("nested cut metrics were computed in postorder");
-    let mut items = 0usize;
-    for clip in &cut.clips {
-        if clip.output_start >= end {
-            break;
-        }
-        let output_end = clip.output_start.saturating_add(clip.content_end);
-        let overlap_start = start.max(clip.output_start);
-        let overlap_end = end.min(output_end);
-        if overlap_start >= overlap_end {
-            continue;
-        }
-        let source_start = clip.input_start + (overlap_start - clip.output_start);
-        let source_end = clip.input_start + (overlap_end - clip.output_start);
-        items = saturating_item_add(
-            items,
-            count_source_items(cuts, &clip.source, source_start, source_end),
-        );
-        if items > MAX_COMPILED_ITEMS {
-            break;
-        }
-    }
-    items
+    clip.slot.unwrap_or(input_end - input_start)
 }
 
 fn saturating_item_add(current: usize, addition: usize) -> usize {
@@ -830,4 +827,78 @@ fn ensure_sequence_duration(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cut, CutSource, ExtraFields, ShotSource};
+
+    fn shot_clip(id: String) -> Clip {
+        Clip {
+            id,
+            source: ClipSource::Shot(ShotSource {
+                shot: "shot-1".into(),
+                take: None,
+                extra: ExtraFields::default(),
+                source_extra: ExtraFields::default(),
+            }),
+            in_frame: 0,
+            out_frame: None,
+            slot: None,
+            extra: ExtraFields::default(),
+        }
+    }
+
+    fn cut_clip(id: String, cut: String) -> Clip {
+        Clip {
+            id,
+            source: ClipSource::Cut(CutSource {
+                cut,
+                extra: ExtraFields::default(),
+                source_extra: ExtraFields::default(),
+            }),
+            in_frame: 0,
+            out_frame: None,
+            slot: None,
+            extra: ExtraFields::default(),
+        }
+    }
+
+    #[test]
+    fn cut_analysis_steps_are_linear_for_a_thirty_thousand_cut_chain() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../tests/fixtures/small.json"))
+                .expect("fixture is a project");
+        project.cuts = (0..30_000)
+            .map(|index| Cut {
+                id: format!("chain-{index}"),
+                name: String::new(),
+                clips: vec![if index == 29_999 {
+                    shot_clip(format!("clip-{index}"))
+                } else {
+                    cut_clip(format!("clip-{index}"), format!("chain-{}", index + 1))
+                }],
+                extra: ExtraFields::default(),
+            })
+            .collect();
+
+        reset_analysis_steps();
+        let analysis = analyze_cuts(&project);
+        assert!(matches!(
+            analysis.check("chain-0"),
+            Err(CompileError::Limit { ref field, .. }) if field == "nesting depth"
+        ));
+        let nodes = project.cuts.len();
+        let clips = project
+            .cuts
+            .iter()
+            .map(|cut| cut.clips.len())
+            .sum::<usize>();
+        assert!(
+            analysis_steps() <= 2 * (nodes + clips),
+            "analysis used {} steps for {nodes} cuts and {clips} clips",
+            analysis_steps()
+        );
+    }
 }
