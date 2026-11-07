@@ -217,7 +217,7 @@ fn stale_commit_conflicts_with_an_intervening_undo_record() {
 
     let stale = commit(
         directory.path(),
-        &seeded.version,
+        &bob.version,
         vec![update_shot("shot-1", "stale")],
         agent("alice"),
         None,
