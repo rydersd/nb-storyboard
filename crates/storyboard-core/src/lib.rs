@@ -12,7 +12,7 @@ pub use compile::{
     compile_story, sample,
 };
 pub use model::*;
-pub use ops::{Applied, Op, OpError, Patch, RefTarget, apply};
+pub use ops::{Applied, Op, OpError, OpIssue, Patch, RefTarget, RestoreChange, apply};
 pub use validate::{ValidationIssue, validate};
 
 /// Parses exactly the SVG/CSS color subset accepted by the renderer.

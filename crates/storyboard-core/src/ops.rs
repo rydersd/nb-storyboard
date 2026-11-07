@@ -12,13 +12,14 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     Author, Clip, ClipSource, Cut, ExtraFields, Layer, Panel, Pin, Position, Project, Scene, Shot,
-    Sticky, Take, footprint::sorted, validate,
+    Sticky, Take, ValidationIssue, footprint::sorted, validate,
 };
 
 pub type Patch = Map<String, Value>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "op")]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Op {
     Batch {
         ops: Vec<Op>,
@@ -215,15 +216,26 @@ pub enum Op {
         node: String,
         position: Option<Position>,
     },
-    /// Exact state restoration, emitted only as an inverse and excluded from public schemas.
-    RestoreProject {
-        project: Box<Project>,
+    /// A compact, path-scoped inverse. It is deliberately not a project snapshot.
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    RestoreChanges {
+        changes: Vec<RestoreChange>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RestoreChange {
+    pub path: Vec<String>,
+    pub value: Option<Value>,
 }
 
 impl Op {
     pub fn is_internal(&self) -> bool {
-        matches!(self, Self::RestoreProject { .. })
+        match self {
+            Self::Batch { ops } => ops.iter().any(Self::is_internal),
+            _ => false,
+        }
     }
 
     /// The authors a write proposes to store. Task 6 uses this before committing a write.
@@ -237,7 +249,8 @@ impl Op {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "target")]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum RefTarget {
     Shot { shot: String },
     Take { shot: String, take: String },
@@ -248,28 +261,69 @@ pub struct Applied {
     pub inverse: Vec<Op>,
     pub footprints: Vec<String>,
     pub unpinned_stickies: Vec<String>,
+    pub created_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpError {
+    pub field: String,
+    pub message: String,
+    pub valid: Vec<String>,
+    pub issues: Vec<OpIssue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpIssue {
+    pub field: String,
     pub message: String,
     pub valid: Vec<String>,
 }
 
 impl OpError {
     fn new(message: impl Into<String>) -> Self {
+        let message = message.into();
         Self {
-            message: message.into(),
+            field: String::new(),
+            message: message.clone(),
             valid: Vec::new(),
+            issues: vec![OpIssue {
+                field: String::new(),
+                message,
+                valid: Vec::new(),
+            }],
         }
     }
     fn options(message: impl Into<String>, valid: impl IntoIterator<Item = String>) -> Self {
         let mut valid: Vec<_> = valid.into_iter().collect();
         valid.sort();
         valid.dedup();
+        let message = message.into();
         Self {
-            message: message.into(),
-            valid,
+            field: String::new(),
+            message: message.clone(),
+            valid: valid.clone(),
+            issues: vec![OpIssue {
+                field: String::new(),
+                message,
+                valid,
+            }],
+        }
+    }
+    fn validation(issues: &[ValidationIssue]) -> Self {
+        let issues: Vec<_> = issues
+            .iter()
+            .map(|issue| OpIssue {
+                field: issue.field.clone(),
+                message: issue.message.clone(),
+                valid: issue.valid.clone(),
+            })
+            .collect();
+        let first = issues.first().expect("validation errors are not empty");
+        Self {
+            field: first.field.clone(),
+            message: first.message.clone(),
+            valid: first.valid.clone(),
+            issues,
         }
     }
 }
@@ -283,27 +337,25 @@ impl Error for OpError {}
 
 /// Applies one operation atomically. Any invalid result is discarded before the caller sees it.
 pub fn apply(project: &mut Project, op: &Op) -> Result<Applied, OpError> {
+    if op.is_internal() {
+        return Err(OpError::new("internal operations cannot be submitted"));
+    }
     let before = project.clone();
     let mut next = project.clone();
     let mut effect = Effect::default();
     execute(&mut next, op, &mut effect)?;
     let issues = validate(&next);
     if !issues.is_empty() {
-        return Err(OpError::options(
-            format!(
-                "operation would make the project invalid: {}",
-                issues[0].message
-            ),
-            issues.iter().flat_map(|issue| issue.valid.clone()),
-        ));
+        return Err(OpError::validation(&issues));
     }
     *project = next;
     Ok(Applied {
-        inverse: vec![Op::RestoreProject {
-            project: Box::new(before),
+        inverse: vec![Op::RestoreChanges {
+            changes: project_changes(&before, project)?,
         }],
         footprints: sorted(effect.footprints),
         unpinned_stickies: sorted(effect.unpinned),
+        created_ids: sorted(effect.created),
     })
 }
 
@@ -311,16 +363,110 @@ pub fn apply(project: &mut Project, op: &Op) -> Result<Applied, OpError> {
 struct Effect {
     footprints: Vec<String>,
     unpinned: Vec<String>,
+    created: Vec<String>,
 }
 impl Effect {
     fn touch(&mut self, value: impl Into<String>) {
-        self.footprints.push(value.into());
+        self.footprints.push(canonical_footprint(&value.into()));
     }
     fn unpinned(&mut self, values: Vec<String>) {
         for sticky in values {
             self.touch(format!("sticky/{sticky}"));
             self.unpinned.push(sticky);
         }
+    }
+    fn created(&mut self, id: impl Into<String>) {
+        self.created.push(id.into());
+    }
+}
+
+fn canonical_footprint(value: &str) -> String {
+    let parts: Vec<_> = value.split('/').collect();
+    match parts.as_slice() {
+        ["take", shot, take, tail @ ..] => {
+            let tail = match tail {
+                ["panels", rest @ ..] => std::iter::once("panel")
+                    .chain(rest.iter().copied())
+                    .collect::<Vec<_>>(),
+                _ => tail.to_vec(),
+            };
+            std::iter::once("shot")
+                .chain([*shot, "take", *take])
+                .chain(tail)
+                .collect::<Vec<_>>()
+                .join("/")
+        }
+        ["panel", shot, take, panel, tail @ ..] => {
+            let tail = match tail {
+                ["layers", rest @ ..] => std::iter::once("layer")
+                    .chain(rest.iter().copied())
+                    .collect::<Vec<_>>(),
+                _ => tail.to_vec(),
+            };
+            std::iter::once("shot")
+                .chain([*shot, "take", *take, "panel", *panel])
+                .chain(tail)
+                .collect::<Vec<_>>()
+                .join("/")
+        }
+        ["layer", shot, take, panel, layer, tail @ ..] => std::iter::once("shot")
+            .chain([*shot, "take", *take, "panel", *panel, "layer", *layer])
+            .chain(tail.iter().copied())
+            .collect::<Vec<_>>()
+            .join("/"),
+        ["clip", cut, clip, tail @ ..] => std::iter::once("cut")
+            .chain([*cut, "clip", *clip])
+            .chain(tail.iter().copied())
+            .collect::<Vec<_>>()
+            .join("/"),
+        ["shot", shot, "takes", rest @ ..] => std::iter::once("shot")
+            .chain([*shot, "take"])
+            .chain(rest.iter().copied())
+            .collect::<Vec<_>>()
+            .join("/"),
+        _ => value.to_owned(),
+    }
+}
+
+fn node_exists(project: &Project, node: &str) -> bool {
+    project.scenes.iter().any(|scene| scene.id == node)
+        || project
+            .scenes
+            .iter()
+            .flat_map(|scene| &scene.shots)
+            .any(|shot| shot.id == node)
+        || project.cuts.iter().any(|cut| cut.id == node)
+        || project.stickies.iter().any(|sticky| sticky.id == node)
+}
+
+fn node_footprint(project: &Project, node: &str) -> String {
+    if project.scenes.iter().any(|scene| scene.id == node) {
+        format!("scene/{node}")
+    } else if project.cuts.iter().any(|cut| cut.id == node) {
+        format!("cut/{node}")
+    } else if project.stickies.iter().any(|sticky| sticky.id == node) {
+        format!("sticky/{node}")
+    } else {
+        format!("shot/{node}")
+    }
+}
+
+fn pin_footprint(pin: &Pin) -> String {
+    match pin {
+        Pin::None => "sticky".to_owned(),
+        Pin::Scene(scene) => format!("scene/{scene}"),
+        Pin::Shot(shot) => format!("shot/{shot}"),
+        Pin::Take { shot, take } => format!("shot/{shot}/take/{take}"),
+        Pin::Panel { shot, take, panel } => format!("shot/{shot}/take/{take}/panel/{panel}"),
+        Pin::Layer {
+            shot,
+            take,
+            panel,
+            layer,
+        } => {
+            format!("shot/{shot}/take/{take}/panel/{panel}/layer/{layer}")
+        }
+        Pin::Clip { cut, clip } => format!("cut/{cut}/clip/{clip}"),
     }
 }
 
@@ -331,10 +477,7 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
                 execute(project, op, effect)?;
             }
         }
-        Op::RestoreProject { project: saved } => {
-            *project = (**saved).clone();
-            effect.touch("project");
-        }
+        Op::RestoreChanges { changes } => restore_changes(project, changes)?,
         Op::AddScene { id, title, index } => {
             let id = next_id(project, "scene", id.as_deref())?;
             let destination = index.unwrap_or(project.scenes.len());
@@ -350,6 +493,8 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             )?;
             effect.touch(format!("scene/{id}"));
             effect.touch("scene/order");
+            effect.touch("ids/scene");
+            effect.created(id);
         }
         Op::RemoveScene { scene } => {
             let index = scene_index(project, scene)?;
@@ -414,6 +559,10 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             insert(&mut scene.shots, destination, shot)?;
             effect.touch(format!("shot/{shot_id}"));
             effect.touch(format!("scene/{}/order", scene.id));
+            effect.touch("ids/shot");
+            effect.touch("ids/take");
+            effect.touch("ids/panel");
+            effect.created(shot_id);
         }
         Op::RemoveShot { shot } => {
             refuse_shots_in_cuts(project, &HashSet::from([shot.clone()]))?;
@@ -468,6 +617,8 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             )?;
             effect.touch(format!("take/{}/{id}", shot.id));
             effect.touch(format!("shot/{}/takes/order", shot.id));
+            effect.touch("ids/take");
+            effect.created(id);
         }
         Op::RemoveTake { shot, take } => {
             if project.cuts.iter().any(|cut| cut.clips.iter().any(|clip| matches!(&clip.source, ClipSource::Shot(source) if source.shot == *shot && source.take.as_deref() == Some(take)))) { return Err(OpError::new("cannot remove a take explicitly used by a clip")); }
@@ -511,6 +662,7 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
                 ));
             }
             shot_obj.selected_take = take.clone();
+            effect.touch(format!("take/{shot}/{take}"));
             effect.touch(format!("shot/{shot}/field/selected_take"));
         }
         Op::DuplicateTake {
@@ -520,6 +672,7 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             index,
         } => {
             let id = next_id(project, "take", id.as_deref())?;
+            effect.touch(format!("take/{shot}/{take}"));
             let mut duplicate = {
                 let shot_obj = shot_mut(project, shot)?;
                 shot_obj.takes[by_id(&shot_obj.takes, take, |take| &take.id)?].clone()
@@ -531,6 +684,8 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             insert(&mut shot_obj.takes, destination, duplicate)?;
             effect.touch(format!("take/{shot}/{id}"));
             effect.touch(format!("shot/{shot}/takes/order"));
+            effect.touch("ids/take");
+            effect.created(id);
         }
         Op::AddPanel {
             shot,
@@ -558,6 +713,8 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             )?;
             effect.touch(format!("panel/{shot}/{}/{}", take.id, id));
             effect.touch(format!("take/{shot}/{}/panels/order", take.id));
+            effect.touch("ids/panel");
+            effect.created(id);
         }
         Op::RemovePanel { shot, take, panel } => {
             let removed = {
@@ -620,20 +777,22 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
                     opacity: 1.0,
                     hidden: false,
                     label: String::new(),
-                    src: None,
+                    src: (layer_type == "image").then(|| "sources/image.png".to_owned()),
                     fit: None,
                     crop: None,
-                    text: None,
+                    text: (layer_type == "text").then(|| "Text".to_owned()),
                     font_size: None,
                     weight: None,
                     align: None,
-                    color: None,
-                    fill: None,
+                    color: (layer_type == "text").then(|| "#000000".to_owned()),
+                    fill: (layer_type == "solid").then(|| "#000000".to_owned()),
                     extra: ExtraFields::new(),
                 },
             )?;
             effect.touch(format!("layer/{shot}/{take}/{}/{}", panel.id, id));
             effect.touch(format!("panel/{shot}/{take}/{}/layers/order", panel.id));
+            effect.touch("ids/layer");
+            effect.created(id);
         }
         Op::RemoveLayer {
             shot,
@@ -706,6 +865,7 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             pin,
         } => {
             let id = next_id(project, "sticky", id.as_deref())?;
+            effect.touch(pin_footprint(pin));
             project.stickies.push(Sticky {
                 id: id.clone(),
                 text: text.clone(),
@@ -719,6 +879,8 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             });
             effect.touch(format!("sticky/{id}"));
             effect.touch("sticky/order");
+            effect.touch("ids/sticky");
+            effect.created(id);
         }
         Op::RemoveSticky { sticky } => {
             if project
@@ -772,6 +934,8 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             )?;
             effect.touch(format!("clip/{}/{id}", cut.id));
             effect.touch(format!("cut/{}/order", cut.id));
+            effect.touch("ids/clip");
+            effect.created(id);
         }
         Op::RemoveClip { cut, clip } => {
             {
@@ -810,6 +974,8 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             )?;
             effect.touch(format!("cut/{id}"));
             effect.touch("cut/order");
+            effect.touch("ids/cut");
+            effect.created(id);
         }
         Op::RemoveCut { cut } => {
             if project.cuts.iter().any(|candidate| candidate.id != *cut && candidate.clips.iter().any(|clip| matches!(&clip.source, ClipSource::Cut(source) if source.cut == *cut))) { return Err(OpError::new("cannot remove a cut used by another cut")); }
@@ -877,6 +1043,7 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             }
             for id in ids {
                 sticky_mut(project, &id)?.resolved = true;
+                effect.touch(format!("sticky/{id}"));
                 effect.touch(format!("sticky/{id}/field/resolved"));
             }
         }
@@ -888,6 +1055,7 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             author,
         } => {
             let _ = sticky_mut(project, sticky)?;
+            effect.touch(format!("sticky/{sticky}"));
             let id = next_id(project, "sticky", id.as_deref())?;
             project.stickies.push(Sticky {
                 id: id.clone(),
@@ -902,17 +1070,26 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             });
             effect.touch(format!("sticky/{id}"));
             effect.touch("sticky/order");
+            effect.touch("ids/sticky");
+            effect.created(id);
         }
         Op::MoveNode { node, position } => {
+            if !node_exists(project, node) {
+                return Err(OpError::new(format!("unknown node {node}")));
+            }
             if let Some(position) = position {
-                project
-                    .layout
-                    .positions
-                    .insert(node.clone(), position.clone());
+                let mut position = position.clone();
+                if let Some(previous) = project.layout.positions.get(node) {
+                    let mut extra = previous.extra.clone();
+                    extra.extend(position.extra);
+                    position.extra = extra;
+                }
+                project.layout.positions.insert(node.clone(), position);
             } else {
                 project.layout.positions.remove(node);
             }
             effect.touch(format!("layout/{node}"));
+            effect.touch(node_footprint(project, node));
         }
     }
     Ok(())
@@ -930,6 +1107,111 @@ fn blank_panel(id: String) -> Panel {
         extra: ExtraFields::new(),
     }
 }
+
+fn project_changes(before: &Project, after: &Project) -> Result<Vec<RestoreChange>, OpError> {
+    let before = serde_json::to_value(before).map_err(|error| OpError::new(error.to_string()))?;
+    let after = serde_json::to_value(after).map_err(|error| OpError::new(error.to_string()))?;
+    let mut changes = Vec::new();
+    diff_values(&before, &after, &mut Vec::new(), &mut changes);
+    Ok(changes)
+}
+
+fn diff_values(
+    before: &Value,
+    after: &Value,
+    path: &mut Vec<String>,
+    changes: &mut Vec<RestoreChange>,
+) {
+    if before == after {
+        return;
+    }
+    match (before, after) {
+        (Value::Object(before), Value::Object(after)) => {
+            let keys: BTreeSet<_> = before.keys().chain(after.keys()).cloned().collect();
+            for key in keys {
+                path.push(key.clone());
+                match (before.get(&key), after.get(&key)) {
+                    (Some(before), Some(after)) => diff_values(before, after, path, changes),
+                    (before, _) => changes.push(RestoreChange {
+                        path: path.clone(),
+                        value: before.cloned(),
+                    }),
+                }
+                path.pop();
+            }
+        }
+        (Value::Array(before), Value::Array(after)) if before.len() == after.len() => {
+            for (index, (before, after)) in before.iter().zip(after).enumerate() {
+                path.push(index.to_string());
+                diff_values(before, after, path, changes);
+                path.pop();
+            }
+        }
+        _ => changes.push(RestoreChange {
+            path: path.clone(),
+            value: Some(before.clone()),
+        }),
+    }
+}
+
+fn restore_changes(project: &mut Project, changes: &[RestoreChange]) -> Result<(), OpError> {
+    let mut document =
+        serde_json::to_value(&*project).map_err(|error| OpError::new(error.to_string()))?;
+    for change in changes {
+        restore_value(&mut document, &change.path, change.value.clone())?;
+    }
+    *project = serde_json::from_value(document)
+        .map_err(|error| OpError::new(format!("invalid inverse: {error}")))?;
+    Ok(())
+}
+
+fn restore_value(root: &mut Value, path: &[String], value: Option<Value>) -> Result<(), OpError> {
+    if path.is_empty() {
+        *root = value.ok_or_else(|| OpError::new("an inverse cannot remove the project root"))?;
+        return Ok(());
+    }
+    let (last, parents) = path.split_last().expect("path is not empty");
+    let mut target = root;
+    for segment in parents {
+        target = match target {
+            Value::Object(object) => object
+                .get_mut(segment)
+                .ok_or_else(|| OpError::new("inverse target no longer exists"))?,
+            Value::Array(items) => items
+                .get_mut(
+                    segment
+                        .parse::<usize>()
+                        .map_err(|_| OpError::new("invalid inverse index"))?,
+                )
+                .ok_or_else(|| OpError::new("inverse index no longer exists"))?,
+            _ => return Err(OpError::new("inverse target is not a container")),
+        };
+    }
+    match target {
+        Value::Object(object) => match value {
+            Some(value) => {
+                object.insert(last.clone(), value);
+            }
+            None => {
+                object.remove(last);
+            }
+        },
+        Value::Array(items) => {
+            let index = last
+                .parse::<usize>()
+                .map_err(|_| OpError::new("invalid inverse index"))?;
+            let value =
+                value.ok_or_else(|| OpError::new("an inverse cannot remove an array item"))?;
+            let item = items
+                .get_mut(index)
+                .ok_or_else(|| OpError::new("inverse index no longer exists"))?;
+            *item = value;
+        }
+        _ => return Err(OpError::new("inverse target is not a container")),
+    }
+    Ok(())
+}
+
 fn now() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -960,8 +1242,14 @@ fn move_item<T>(
 ) -> Result<(), OpError> {
     let old = by_id(items, wanted, id)?;
     let item = items.remove(old);
-    let destination = index.min(items.len());
-    items.insert(destination, item);
+    if index > items.len() {
+        let valid = (0..=items.len())
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>();
+        items.insert(old, item);
+        return Err(OpError::options("index is outside the list", valid));
+    }
+    items.insert(index, item);
     Ok(())
 }
 fn options_for(message: &str, values: impl IntoIterator<Item = String>) -> OpError {
@@ -1046,13 +1334,27 @@ fn patch_value<T>(target: &mut T, patch: &Patch, valid: &[&str]) -> Result<(), O
 where
     T: Serialize + for<'de> Deserialize<'de>,
 {
-    for key in patch.keys() {
-        if !valid.contains(&key.as_str()) {
-            return Err(OpError::options(
-                format!("unknown patch field {key}"),
-                valid.iter().map(|field| (*field).to_owned()),
-            ));
-        }
+    let unknown: Vec<_> = patch
+        .keys()
+        .filter(|key| !valid.contains(&key.as_str()))
+        .collect();
+    if !unknown.is_empty() {
+        let valid: Vec<_> = valid.iter().map(|field| (*field).to_owned()).collect();
+        let issues = unknown
+            .iter()
+            .map(|key| OpIssue {
+                field: (*key).clone(),
+                message: format!("unknown patch field {key}"),
+                valid: valid.clone(),
+            })
+            .collect::<Vec<_>>();
+        let first = &issues[0];
+        return Err(OpError {
+            field: first.field.clone(),
+            message: first.message.clone(),
+            valid: first.valid.clone(),
+            issues,
+        });
     }
     let mut value =
         serde_json::to_value(&*target).map_err(|error| OpError::new(error.to_string()))?;

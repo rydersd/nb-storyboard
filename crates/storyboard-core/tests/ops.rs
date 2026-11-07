@@ -268,49 +268,222 @@ fn op_move_shot_keeps_identity() {
 #[test]
 fn op_json_round_trips_every_public_variant_and_nested_batches() {
     let ops = vec![
-        Op::AddScene { id: Some("scene-new".into()), title: "New".into(), index: Some(0) },
-        Op::RemoveScene { scene: "scene-1".into() },
-        Op::MoveScene { scene: "scene-1".into(), index: 1 },
-        Op::UpdateScene { scene: "scene-1".into(), patch: patch([("title", json!("Changed"))]) },
-        Op::AddShot { scene: "scene-1".into(), id: Some("shot-new".into()), title: "New".into(), index: Some(0) },
-        Op::RemoveShot { shot: "shot-2".into() },
-        Op::MoveShot { shot: "shot-2".into(), index: 0 },
-        Op::UpdateShot { shot: "shot-2".into(), patch: patch([("title", json!("Changed"))]) },
-        Op::AddTake { shot: "shot-2".into(), id: Some("take-new".into()), name: "New".into(), index: Some(0) },
-        Op::RemoveTake { shot: "shot-1".into(), take: "take-2".into() },
-        Op::MoveTake { shot: "shot-1".into(), take: "take-2".into(), index: 0 },
-        Op::UpdateTake { shot: "shot-1".into(), take: "take-1".into(), patch: patch([("name", json!("Changed"))]) },
-        Op::SelectTake { shot: "shot-1".into(), take: "take-2".into() },
-        Op::DuplicateTake { shot: "shot-1".into(), take: "take-1".into(), id: Some("take-copy".into()), index: Some(0) },
-        Op::AddPanel { shot: "shot-2".into(), take: "take-3".into(), id: Some("panel-new".into()), time: 0.5, index: Some(0) },
-        Op::RemovePanel { shot: "shot-1".into(), take: "take-1".into(), panel: "panel-1".into() },
-        Op::MovePanel { shot: "shot-1".into(), take: "take-1".into(), panel: "panel-1".into(), index: 0 },
-        Op::UpdatePanel { shot: "shot-1".into(), take: "take-1".into(), panel: "panel-1".into(), patch: patch([("title", json!("Changed"))]) },
-        Op::AddLayer { shot: "shot-1".into(), take: "take-1".into(), panel: "panel-1".into(), id: Some("layer-new".into()), layer_type: "box".into(), index: Some(0) },
-        Op::RemoveLayer { shot: "shot-1".into(), take: "take-1".into(), panel: "panel-1".into(), layer: "layer-1".into() },
-        Op::MoveLayer { shot: "shot-1".into(), take: "take-1".into(), panel: "panel-1".into(), layer: "layer-1".into(), index: 0 },
-        Op::UpdateLayer { shot: "shot-1".into(), take: "take-1".into(), panel: "panel-1".into(), layer: "layer-1".into(), patch: patch([("label", json!("Changed"))]) },
-        Op::AddSticky { id: Some("sticky-new".into()), text: "Note".into(), kind: "note".into(), author: Author::Human, pin: Pin::None },
-        Op::RemoveSticky { sticky: "sticky-1".into() },
-        Op::MoveSticky { sticky: "sticky-1".into(), index: 0 },
-        Op::UpdateSticky { sticky: "sticky-1".into(), patch: patch([("text", json!("Changed"))]) },
-        Op::AddClip { cut: "cut-alt".into(), id: Some("clip-new".into()), source: ClipSource::Shot(ShotSource { shot: "shot-2".into(), take: None, extra: Map::new(), source_extra: Map::new() }), index: Some(0) },
-        Op::RemoveClip { cut: "cut-main".into(), clip: "clip-1".into() },
-        Op::ReorderClip { cut: "cut-main".into(), clip: "clip-2".into(), index: 0 },
-        Op::UpdateClip { cut: "cut-main".into(), clip: "clip-1".into(), patch: patch([("in", json!(1))]) },
-        Op::AddCut { id: Some("cut-new".into()), name: "New".into(), index: Some(0) },
-        Op::RemoveCut { cut: "cut-main".into() },
-        Op::SetActiveCut { cut: Some("cut-alt".into()) },
-        Op::MoveShotBetweenScenes { shot: "shot-2".into(), scene: "scene-2".into(), index: 1 },
-        Op::AddRef { target: RefTarget::Shot { shot: "shot-1".into() }, reference: "refs/new.png".into(), index: Some(0) },
-        Op::RemoveRef { target: RefTarget::Shot { shot: "shot-1".into() }, reference: "refs/old.png".into() },
-        Op::ResolveSticky { sticky: "sticky-1".into() },
-        Op::ReplySticky { sticky: "sticky-1".into(), id: Some("sticky-reply".into()), text: "Reply".into(), kind: "note".into(), author: Author::Human },
-        Op::MoveNode { node: "shot-1".into(), position: Some(Position { x: 1.0, y: 2.0, extra: Map::new() }) },
-        Op::Batch { ops: vec![
-            Op::UpdateShot { shot: "shot-1".into(), patch: patch([("title", json!("Nested"))]) },
-            Op::Batch { ops: vec![Op::SetActiveCut { cut: None }] },
-        ] },
+        Op::AddScene {
+            id: Some("scene-new".into()),
+            title: "New".into(),
+            index: Some(0),
+        },
+        Op::RemoveScene {
+            scene: "scene-1".into(),
+        },
+        Op::MoveScene {
+            scene: "scene-1".into(),
+            index: 1,
+        },
+        Op::UpdateScene {
+            scene: "scene-1".into(),
+            patch: patch([("title", json!("Changed"))]),
+        },
+        Op::AddShot {
+            scene: "scene-1".into(),
+            id: Some("shot-new".into()),
+            title: "New".into(),
+            index: Some(0),
+        },
+        Op::RemoveShot {
+            shot: "shot-2".into(),
+        },
+        Op::MoveShot {
+            shot: "shot-2".into(),
+            index: 0,
+        },
+        Op::UpdateShot {
+            shot: "shot-2".into(),
+            patch: patch([("title", json!("Changed"))]),
+        },
+        Op::AddTake {
+            shot: "shot-2".into(),
+            id: Some("take-new".into()),
+            name: "New".into(),
+            index: Some(0),
+        },
+        Op::RemoveTake {
+            shot: "shot-1".into(),
+            take: "take-2".into(),
+        },
+        Op::MoveTake {
+            shot: "shot-1".into(),
+            take: "take-2".into(),
+            index: 0,
+        },
+        Op::UpdateTake {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            patch: patch([("name", json!("Changed"))]),
+        },
+        Op::SelectTake {
+            shot: "shot-1".into(),
+            take: "take-2".into(),
+        },
+        Op::DuplicateTake {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            id: Some("take-copy".into()),
+            index: Some(0),
+        },
+        Op::AddPanel {
+            shot: "shot-2".into(),
+            take: "take-3".into(),
+            id: Some("panel-new".into()),
+            time: 0.5,
+            index: Some(0),
+        },
+        Op::RemovePanel {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+        },
+        Op::MovePanel {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+            index: 0,
+        },
+        Op::UpdatePanel {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+            patch: patch([("title", json!("Changed"))]),
+        },
+        Op::AddLayer {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+            id: Some("layer-new".into()),
+            layer_type: "box".into(),
+            index: Some(0),
+        },
+        Op::RemoveLayer {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+            layer: "layer-1".into(),
+        },
+        Op::MoveLayer {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+            layer: "layer-1".into(),
+            index: 0,
+        },
+        Op::UpdateLayer {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+            layer: "layer-1".into(),
+            patch: patch([("label", json!("Changed"))]),
+        },
+        Op::AddSticky {
+            id: Some("sticky-new".into()),
+            text: "Note".into(),
+            kind: "note".into(),
+            author: Author::Human,
+            pin: Pin::None,
+        },
+        Op::RemoveSticky {
+            sticky: "sticky-1".into(),
+        },
+        Op::MoveSticky {
+            sticky: "sticky-1".into(),
+            index: 0,
+        },
+        Op::UpdateSticky {
+            sticky: "sticky-1".into(),
+            patch: patch([("text", json!("Changed"))]),
+        },
+        Op::AddClip {
+            cut: "cut-alt".into(),
+            id: Some("clip-new".into()),
+            source: ClipSource::Shot(ShotSource {
+                shot: "shot-2".into(),
+                take: None,
+                extra: Map::new(),
+                source_extra: Map::new(),
+            }),
+            index: Some(0),
+        },
+        Op::RemoveClip {
+            cut: "cut-main".into(),
+            clip: "clip-1".into(),
+        },
+        Op::ReorderClip {
+            cut: "cut-main".into(),
+            clip: "clip-2".into(),
+            index: 0,
+        },
+        Op::UpdateClip {
+            cut: "cut-main".into(),
+            clip: "clip-1".into(),
+            patch: patch([("in", json!(1))]),
+        },
+        Op::AddCut {
+            id: Some("cut-new".into()),
+            name: "New".into(),
+            index: Some(0),
+        },
+        Op::RemoveCut {
+            cut: "cut-main".into(),
+        },
+        Op::SetActiveCut {
+            cut: Some("cut-alt".into()),
+        },
+        Op::MoveShotBetweenScenes {
+            shot: "shot-2".into(),
+            scene: "scene-2".into(),
+            index: 1,
+        },
+        Op::AddRef {
+            target: RefTarget::Shot {
+                shot: "shot-1".into(),
+            },
+            reference: "refs/new.png".into(),
+            index: Some(0),
+        },
+        Op::RemoveRef {
+            target: RefTarget::Shot {
+                shot: "shot-1".into(),
+            },
+            reference: "refs/old.png".into(),
+        },
+        Op::ResolveSticky {
+            sticky: "sticky-1".into(),
+        },
+        Op::ReplySticky {
+            sticky: "sticky-1".into(),
+            id: Some("sticky-reply".into()),
+            text: "Reply".into(),
+            kind: "note".into(),
+            author: Author::Human,
+        },
+        Op::MoveNode {
+            node: "shot-1".into(),
+            position: Some(Position {
+                x: 1.0,
+                y: 2.0,
+                extra: Map::new(),
+            }),
+        },
+        Op::Batch {
+            ops: vec![
+                Op::UpdateShot {
+                    shot: "shot-1".into(),
+                    patch: patch([("title", json!("Nested"))]),
+                },
+                Op::Batch {
+                    ops: vec![Op::SetActiveCut { cut: None }],
+                },
+            ],
+        },
     ];
     for op in ops {
         let wire = serde_json::to_string(&op).expect("each operation serializes");
@@ -323,16 +496,25 @@ fn op_json_round_trips_every_public_variant_and_nested_batches() {
 fn op_json_round_trips_inverse_and_applies_identically() {
     let op = Op::Batch {
         ops: vec![
-            Op::UpdateShot { shot: "shot-1".into(), patch: patch([("title", json!("Changed"))]) },
-            Op::SelectTake { shot: "shot-1".into(), take: "take-2".into() },
+            Op::UpdateShot {
+                shot: "shot-1".into(),
+                patch: patch([("title", json!("Changed"))]),
+            },
+            Op::SelectTake {
+                shot: "shot-1".into(),
+                take: "take-2".into(),
+            },
         ],
     };
     let mut direct = fixture();
     let mut decoded = direct.clone();
     let applied = apply(&mut direct, &op).expect("the direct op applies");
     let wire = serde_json::to_string(&op).expect("operation serializes");
-    apply(&mut decoded, &serde_json::from_str(&wire).expect("operation deserializes"))
-        .expect("the decoded operation applies");
+    apply(
+        &mut decoded,
+        &serde_json::from_str(&wire).expect("operation deserializes"),
+    )
+    .expect("the decoded operation applies");
     assert_eq!(decoded, direct);
     for inverse in applied.inverse {
         let wire = serde_json::to_string(&inverse).expect("inverse serializes");
@@ -345,12 +527,22 @@ fn op_json_round_trips_inverse_and_applies_identically() {
 #[test]
 fn op_inverse_is_scoped_and_keeps_later_disjoint_change() {
     let mut project = fixture();
-    let a = apply(&mut project, &Op::UpdateShot {
-        shot: "shot-1".into(), patch: patch([("title", json!("A"))]),
-    }).expect("A applies");
-    apply(&mut project, &Op::UpdateShot {
-        shot: "shot-2".into(), patch: patch([("title", json!("B"))]),
-    }).expect("B applies");
+    let a = apply(
+        &mut project,
+        &Op::UpdateShot {
+            shot: "shot-1".into(),
+            patch: patch([("title", json!("A"))]),
+        },
+    )
+    .expect("A applies");
+    apply(
+        &mut project,
+        &Op::UpdateShot {
+            shot: "shot-2".into(),
+            patch: patch([("title", json!("B"))]),
+        },
+    )
+    .expect("B applies");
     for inverse in a.inverse {
         apply(&mut project, &inverse).expect("A inverse applies after B");
     }
@@ -361,13 +553,43 @@ fn op_inverse_is_scoped_and_keeps_later_disjoint_change() {
 #[test]
 fn footprint_disjoint_pairs_commute_on_fixture() {
     let operations = vec![
-        Op::UpdateShot { shot: "shot-1".into(), patch: patch([("title", json!("A"))]) },
-        Op::UpdateShot { shot: "shot-2".into(), patch: patch([("title", json!("B"))]) },
-        Op::UpdateScene { scene: "scene-1".into(), patch: patch([("title", json!("S"))]) },
-        Op::UpdatePanel { shot: "shot-1".into(), take: "take-1".into(), panel: "panel-1".into(), patch: patch([("title", json!("P"))]) },
-        Op::UpdateLayer { shot: "shot-1".into(), take: "take-1".into(), panel: "panel-1".into(), layer: "layer-1".into(), patch: patch([("label", json!("L"))]) },
-        Op::UpdateSticky { sticky: "sticky-1".into(), patch: patch([("text", json!("N"))]) },
-        Op::MoveNode { node: "shot-1".into(), position: Some(Position { x: 99.0, y: 98.0, extra: Map::new() }) },
+        Op::UpdateShot {
+            shot: "shot-1".into(),
+            patch: patch([("title", json!("A"))]),
+        },
+        Op::UpdateShot {
+            shot: "shot-2".into(),
+            patch: patch([("title", json!("B"))]),
+        },
+        Op::UpdateScene {
+            scene: "scene-1".into(),
+            patch: patch([("title", json!("S"))]),
+        },
+        Op::UpdatePanel {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+            patch: patch([("title", json!("P"))]),
+        },
+        Op::UpdateLayer {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+            layer: "layer-1".into(),
+            patch: patch([("label", json!("L"))]),
+        },
+        Op::UpdateSticky {
+            sticky: "sticky-1".into(),
+            patch: patch([("text", json!("N"))]),
+        },
+        Op::MoveNode {
+            node: "shot-1".into(),
+            position: Some(Position {
+                x: 99.0,
+                y: 98.0,
+                extra: Map::new(),
+            }),
+        },
     ];
     for left in &operations {
         for right in &operations {
@@ -390,25 +612,54 @@ fn footprint_disjoint_pairs_commute_on_fixture() {
 
 #[test]
 fn footprints_are_hierarchical_and_claim_dependencies() {
-    assert!(overlaps("shot/H/take/T", "shot/H/take/T/panel/P/field/title"));
+    assert!(overlaps(
+        "shot/H/take/T",
+        "shot/H/take/T/panel/P/field/title"
+    ));
     assert!(!overlaps("shot/H", "shot/H2"));
     let mut project = fixture();
-    let remove_take = apply(&mut project, &Op::RemoveTake { shot: "shot-1".into(), take: "take-2".into() })
-        .expect("remove take applies");
+    let remove_take = apply(
+        &mut project,
+        &Op::RemoveTake {
+            shot: "shot-1".into(),
+            take: "take-2".into(),
+        },
+    )
+    .expect("remove take applies");
     let mut project = fixture();
-    let select_take = apply(&mut project, &Op::SelectTake { shot: "shot-1".into(), take: "take-2".into() })
-        .expect("select take applies");
+    let select_take = apply(
+        &mut project,
+        &Op::SelectTake {
+            shot: "shot-1".into(),
+            take: "take-2".into(),
+        },
+    )
+    .expect("select take applies");
     assert!(!disjoint(&remove_take.footprints, &select_take.footprints));
 }
 
 #[test]
 fn add_ids_are_reported_and_same_kind_adds_overlap() {
     let mut project = fixture();
-    let first = apply(&mut project, &Op::AddScene { id: None, title: "One".into(), index: None })
-        .expect("first add applies");
+    let first = apply(
+        &mut project,
+        &Op::AddScene {
+            id: None,
+            title: "One".into(),
+            index: None,
+        },
+    )
+    .expect("first add applies");
     let mut other = fixture();
-    let second = apply(&mut other, &Op::AddScene { id: None, title: "Two".into(), index: None })
-        .expect("second add applies");
+    let second = apply(
+        &mut other,
+        &Op::AddScene {
+            id: None,
+            title: "Two".into(),
+            index: None,
+        },
+    )
+    .expect("second add applies");
     assert_eq!(first.created_ids, ["scene-3"]);
     assert!(!disjoint(&first.footprints, &second.footprints));
 }
@@ -416,13 +667,39 @@ fn add_ids_are_reported_and_same_kind_adds_overlap() {
 #[test]
 fn move_node_preserves_position_unknown_fields_and_rejects_unknown_nodes() {
     let mut project = fixture();
-    project.layout.positions.get_mut("shot-1").unwrap().extra.insert("future".into(), json!(true));
-    apply(&mut project, &Op::MoveNode {
-        node: "shot-1".into(),
-        position: Some(Position { x: 77.0, y: 88.0, extra: Map::new() }),
-    }).expect("known node moves");
-    assert_eq!(project.layout.positions["shot-1"].extra["future"], json!(true));
-    assert!(apply(&mut project, &Op::MoveNode { node: "missing".into(), position: None }).is_err());
+    project
+        .layout
+        .positions
+        .get_mut("shot-1")
+        .unwrap()
+        .extra
+        .insert("future".into(), json!(true));
+    apply(
+        &mut project,
+        &Op::MoveNode {
+            node: "shot-1".into(),
+            position: Some(Position {
+                x: 77.0,
+                y: 88.0,
+                extra: Map::new(),
+            }),
+        },
+    )
+    .expect("known node moves");
+    assert_eq!(
+        project.layout.positions["shot-1"].extra["future"],
+        json!(true)
+    );
+    assert!(
+        apply(
+            &mut project,
+            &Op::MoveNode {
+                node: "missing".into(),
+                position: None
+            }
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -434,10 +711,18 @@ fn add_layer_defaults_are_valid_for_every_type() {
         ("text", patch([("text", json!("Hello"))])),
     ] {
         let mut project = fixture();
-        apply(&mut project, &Op::AddLayer {
-            shot: "shot-2".into(), take: "take-3".into(), panel: "panel-3".into(),
-            id: None, layer_type: layer_type.into(), index: None,
-        }).expect("layer type should add with its required data");
+        apply(
+            &mut project,
+            &Op::AddLayer {
+                shot: "shot-2".into(),
+                take: "take-3".into(),
+                panel: "panel-3".into(),
+                id: None,
+                layer_type: layer_type.into(),
+                index: None,
+            },
+        )
+        .expect("layer type should add with its required data");
         let layer = project.scenes[0].shots[1].takes[0].panels[0]
             .layers
             .last()
@@ -445,10 +730,17 @@ fn add_layer_defaults_are_valid_for_every_type() {
             .id
             .clone();
         if !patch.is_empty() {
-            apply(&mut project, &Op::UpdateLayer {
-                shot: "shot-2".into(), take: "take-3".into(), panel: "panel-3".into(),
-                layer, patch,
-            }).expect("required layer data applies");
+            apply(
+                &mut project,
+                &Op::UpdateLayer {
+                    shot: "shot-2".into(),
+                    take: "take-3".into(),
+                    panel: "panel-3".into(),
+                    layer,
+                    patch,
+                },
+            )
+            .expect("required layer data applies");
         }
     }
 }

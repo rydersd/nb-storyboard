@@ -321,6 +321,39 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
             );
         }
     }
+    // Layout is keyed only by a bare id.  Refuse cross-kind aliases rather than silently
+    // letting a shot, cut, or sticky overwrite another node's position.
+    let mut layout_ids = HashSet::new();
+    for (field, id) in project
+        .scenes
+        .iter()
+        .flat_map(|scene| {
+            scene.shots.iter().enumerate().map(move |(index, shot)| {
+                (format!("scene {} shot {index}", scene.id), shot.id.as_str())
+            })
+        })
+        .chain(
+            project
+                .cuts
+                .iter()
+                .enumerate()
+                .map(|(index, cut)| (format!("cuts[{index}].id"), cut.id.as_str())),
+        )
+        .chain(
+            project
+                .stickies
+                .iter()
+                .enumerate()
+                .map(|(index, sticky)| (format!("stickies[{index}].id"), sticky.id.as_str())),
+        )
+    {
+        if !layout_ids.insert(id) {
+            issues.push(ValidationIssue::new(
+                field,
+                "id collides with another layout node kind",
+            ));
+        }
+    }
     for (id, position) in &project.layout.positions {
         if !is_valid_id(id) {
             issues.push(ValidationIssue::new(
