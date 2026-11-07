@@ -1884,3 +1884,53 @@ fn op_schema_publishes_external_wire_shapes_only() {
     assert!(wire.contains("add_scene"));
     assert!(!wire.contains("restore_changes"));
 }
+
+#[test]
+fn footprint_cut_sources_share_the_cut_graph() {
+    let mut project = fixture();
+    for id in ["cut-a", "cut-b", "cut-c", "cut-d"] {
+        apply(
+            &mut project,
+            &Op::AddCut {
+                id: Some(id.into()),
+                name: id.into(),
+                index: None,
+            },
+        )
+        .expect("cut added");
+    }
+    let first_shot = project.scenes[0].shots[0].id.clone();
+    for (cut, clip) in [("cut-a", "clip-a"), ("cut-c", "clip-c")] {
+        apply(
+            &mut project,
+            &Op::AddClip {
+                cut: cut.into(),
+                id: Some(clip.into()),
+                source: shot_source(&first_shot, None),
+                index: None,
+            },
+        )
+        .expect("clip added");
+    }
+    let cut_source = |cut: &str| {
+        serde_json::to_value(ClipSource::Cut(storyboard_core::CutSource {
+            cut: cut.into(),
+            extra: Default::default(),
+            source_extra: Default::default(),
+        }))
+        .expect("source serializes")
+    };
+    let update = |cut: &str, clip: &str, target: &str| Op::UpdateClip {
+        cut: cut.into(),
+        clip: clip.into(),
+        patch: patch([("source", cut_source(target))]),
+    };
+    let a = apply(&mut project.clone(), &update("cut-a", "clip-a", "cut-b")).expect("a applies");
+    let b = apply(&mut project.clone(), &update("cut-c", "clip-c", "cut-d")).expect("b applies");
+    assert!(
+        !disjoint(&a.footprints, &b.footprints),
+        "two ops that change cut edges can form a cycle together, so they must overlap: {:?} {:?}",
+        a.footprints,
+        b.footprints
+    );
+}
