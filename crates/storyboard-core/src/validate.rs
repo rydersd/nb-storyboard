@@ -346,18 +346,31 @@ fn validate_compile_limits(project: &Project, issues: &mut Vec<ValidationIssue>)
     }
 
     // Reference issues are reported above, but must not conceal independent sequence limits.
-    // Recompile a reference-safe projection so later clips are still considered.
-    let reference_safe = without_invalid_clip_references(project);
-    if reference_safe != *project {
-        compile_limit_issue(issues, "story", compile_story(&reference_safe));
-        for (index, cut) in reference_safe.cuts.iter().enumerate() {
+    // Each projection makes only an unresolved reference zero-cost for the sequence that uses it.
+    let story_reference_safe = without_invalid_story_references(project);
+    if story_reference_safe != *project {
+        compile_limit_issue(issues, "story", compile_story(&story_reference_safe));
+    }
+    let clip_reference_safe = without_invalid_clip_references(project);
+    if clip_reference_safe != *project {
+        for (index, cut) in clip_reference_safe.cuts.iter().enumerate() {
             compile_limit_issue(
                 issues,
                 &format!("cuts[{index}]"),
-                compile_cut(&reference_safe, &cut.id),
+                compile_cut(&clip_reference_safe, &cut.id),
             );
         }
     }
+}
+
+fn without_invalid_story_references(project: &Project) -> Project {
+    let mut projected = project.clone();
+    for scene in &mut projected.scenes {
+        scene
+            .shots
+            .retain(|shot| shot.takes.iter().any(|take| take.id == shot.selected_take));
+    }
+    projected
 }
 
 fn without_invalid_clip_references(project: &Project) -> Project {
@@ -401,10 +414,14 @@ fn compile_limit_issue(
         | CompileError::Cycle { .. }),
     ) = result
     {
-        issues.push(ValidationIssue::new(
-            format!("{field}.compile"),
-            error.to_string(),
-        ));
+        let field = format!("{field}.compile");
+        let message = error.to_string();
+        if !issues
+            .iter()
+            .any(|issue| issue.field == field && issue.message == message)
+        {
+            issues.push(ValidationIssue::new(field, message));
+        }
     }
 }
 
