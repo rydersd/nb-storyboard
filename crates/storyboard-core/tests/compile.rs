@@ -273,10 +273,78 @@ fn trimmed_nested_cuts(depth: usize, width: usize) -> Project {
 }
 
 #[test]
-fn compile_work_limit_bounds_trimmed_nested_cuts() {
-    let compiled = compile_active(&trimmed_nested_cuts(20, 1000))
-        .expect("a project within every specified limit must compile");
-    assert_eq!(compiled.frames, 1000);
+fn compile_refuses_twenty_levels_of_one_thousand_trimmed_clips() {
+    assert!(matches!(
+        compile_active(&trimmed_nested_cuts(20, 1000)),
+        Err(CompileError::Limit { ref field, .. }) if field == "compiled items"
+    ));
+}
+
+#[test]
+fn compile_refuses_all_black_padding_tree_by_expanded_clip_count() {
+    let mut project = fixture();
+    project.cuts = (0..8)
+        .map(|level| {
+            let clips = (0..10)
+                .map(|index| {
+                    let mut clip = if level == 7 {
+                        shot_clip(format!("leaf-{level}-{index}"), "shot-1")
+                    } else {
+                        cut_clip(
+                            format!("branch-{level}-{index}"),
+                            &format!("padding-{}", level + 1),
+                        )
+                    };
+                    clip.out_frame = Some(0);
+                    clip.slot = Some(1);
+                    clip
+                })
+                .collect();
+            cut(format!("padding-{level}"), clips)
+        })
+        .collect();
+    project.active_cut = Some("padding-0".into());
+
+    assert!(matches!(
+        compile_active(&project),
+        Err(CompileError::Limit { ref field, .. }) if field == "compiled items"
+    ));
+}
+
+fn distinctly_trimmed_nested_cuts(depth: usize, width: usize) -> Project {
+    let mut project = fixture();
+    project.scenes[0].shots[0].duration = 3600.0;
+    project.cuts.clear();
+    for level in (0..depth).rev() {
+        let clips = (0..width)
+            .map(|index| {
+                let mut clip = if level + 1 == depth {
+                    shot_clip(format!("distinct-{level}-{index}"), "shot-1")
+                } else {
+                    cut_clip(
+                        format!("distinct-{level}-{index}"),
+                        &format!("distinct-cut-{}", level + 1),
+                    )
+                };
+                clip.in_frame = index as u64;
+                clip.out_frame = Some(index as u64 + 1);
+                clip
+            })
+            .collect();
+        project
+            .cuts
+            .insert(0, cut(format!("distinct-cut-{level}"), clips));
+    }
+    project.active_cut = Some("distinct-cut-0".into());
+    project
+}
+
+#[test]
+fn compile_refuses_twenty_levels_of_one_thousand_distinct_trims() {
+    assert!(matches!(
+        compile_active(&distinctly_trimmed_nested_cuts(20, 1000)),
+        Err(CompileError::Limit { ref field, .. }) if field == "compiled items"
+    ));
 }
 
 #[test]
@@ -371,6 +439,32 @@ fn compile_thirty_thousand_cut_chain_returns_a_limit_error_without_stack_overflo
         compile_active(&project),
         Err(CompileError::Limit { ref field, .. }) if field == "nesting depth"
     ));
+}
+
+#[test]
+fn validate_analyzes_a_thirty_thousand_cut_chain_once() {
+    let mut project = fixture();
+    project.cuts = (0..30_000)
+        .map(|index| {
+            let clip = if index == 29_999 {
+                shot_clip(format!("validate-chain-clip-{index}"), "shot-1")
+            } else {
+                cut_clip(
+                    format!("validate-chain-clip-{index}"),
+                    &format!("validate-chain-{}", index + 1),
+                )
+            };
+            cut(format!("validate-chain-{index}"), vec![clip])
+        })
+        .collect();
+
+    let issues = validate(&project);
+    assert!(issues.iter().any(|issue| {
+        issue.field == "cuts[0].compile" && issue.message.contains("nesting depth")
+    }));
+    assert!(issues.iter().any(|issue| {
+        issue.field == "cuts[29979].compile" && issue.message.contains("nesting depth")
+    }));
 }
 
 #[test]
