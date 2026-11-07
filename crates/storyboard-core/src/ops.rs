@@ -475,13 +475,29 @@ pub fn apply(project: &mut Project, op: &Op) -> Result<Applied, OpError> {
     }
     *project = next;
     Ok(Applied {
-        inverse: vec![Op::RestoreChanges {
-            changes: project_changes(&before, project)?,
-        }],
+        inverse: inverse_ops(&before, project, op)?,
         footprints: sorted(effect.footprints),
         unpinned_stickies: sorted(effect.unpinned),
         created_ids: sorted(effect.created),
     })
+}
+
+fn inverse_ops(before: &Project, after: &Project, op: &Op) -> Result<Vec<Op>, OpError> {
+    let Op::Batch { ops } = op else {
+        return Ok(vec![Op::RestoreChanges {
+            changes: project_changes(before, after)?,
+        }]);
+    };
+
+    let mut cursor = before.clone();
+    let mut groups = Vec::with_capacity(ops.len());
+    for child in ops {
+        let child_before = cursor.clone();
+        execute(&mut cursor, child, &mut Effect::default())?;
+        groups.push(inverse_ops(&child_before, &cursor, child)?);
+    }
+    debug_assert_eq!(&cursor, after);
+    Ok(groups.into_iter().rev().flatten().collect())
 }
 
 #[derive(Default)]
@@ -661,6 +677,7 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             effect.touch("scene/order");
             effect.touch("ids/scene");
             for shot in &removed.shots {
+                effect.touch(format!("shot/{}", shot.id));
                 effect.touch("ids/shot");
                 let key = format!("shot:{}", shot.id);
                 project.layout.positions.remove(&key);
@@ -989,6 +1006,7 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             )?;
             for key in patch.keys() {
                 if key == "time" {
+                    effect.touch(format!("shot/{shot}/take/{take}/panel/{panel}"));
                     effect.touch(format!("shot/{shot}/timing"));
                 } else {
                     effect.touch(format!("shot/{shot}/take/{take}/panel/{panel}/field/{key}"));
@@ -1344,6 +1362,9 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             }
             project.active_cut = cut.clone();
             effect.touch("active_cut");
+            if let Some(cut) = cut {
+                effect.touch(format!("cut/{cut}"));
+            }
         }
         Op::MoveShotBetweenScenes { shot, scene, index } => {
             let (from, at) = shot_location(project, shot)?;
@@ -1351,6 +1372,7 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             let from_id = project.scenes[from].id.clone();
             let destination = scene_mut(project, scene)?;
             insert(&mut destination.shots, *index, moving, "index")?;
+            effect.touch(format!("shot/{shot}"));
             effect.touch(format!("scene/{from_id}/order"));
             effect.touch(format!("scene/{}/order", destination.id));
         }
@@ -1373,7 +1395,9 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             let index = refs
                 .iter()
                 .position(|value| value == reference)
-                .ok_or_else(|| OpError::at("reference", "unknown ref"))?;
+                .ok_or_else(|| {
+                    OpError::options("reference", "unknown ref", refs.iter().cloned())
+                })?;
             refs.remove(index);
             effect.touch(ref_footprint(target));
         }
@@ -1601,49 +1625,157 @@ fn diff_scenes(
             scene: scene.id.clone(),
         };
         diff_fields(scene, next, target, &["shots"], changes)?;
-        diff_shots(scene, next, changes)?;
     }
+    diff_shots(before, after, changes)?;
     Ok(())
 }
 
 fn diff_shots(
-    before: &Scene,
-    after: &Scene,
+    before: &Project,
+    after: &Project,
     changes: &mut Vec<RestoreChange>,
 ) -> Result<(), OpError> {
-    diff_structure(
-        &before.shots,
-        &after.shots,
-        RestoreParent::Shots {
-            scene: before.id.clone(),
-        },
-        |shot| &shot.id,
-        |shot| RestoreTarget::Shot { shot: shot.into() },
-        changes,
-    )?;
-    for shot in &before.shots {
-        let Some(next) = after.shots.iter().find(|candidate| candidate.id == shot.id) else {
+    for scene in &after.scenes {
+        if !before
+            .scenes
+            .iter()
+            .any(|candidate| candidate.id == scene.id)
+        {
+            continue;
+        }
+        for shot in &scene.shots {
+            if shot_entry(before, &shot.id).is_none() {
+                changes.push(RestoreChange {
+                    action: RestoreAction::Delete {
+                        target: RestoreTarget::Shot {
+                            shot: shot.id.clone(),
+                        },
+                    },
+                });
+            }
+        }
+    }
+
+    for scene in &before.scenes {
+        if !after
+            .scenes
+            .iter()
+            .any(|candidate| candidate.id == scene.id)
+        {
+            continue;
+        }
+        for (index, shot) in scene.shots.iter().enumerate() {
+            match shot_entry(after, &shot.id) {
+                None => changes.push(RestoreChange {
+                    action: RestoreAction::Insert {
+                        parent: RestoreParent::Shots {
+                            scene: scene.id.clone(),
+                        },
+                        index,
+                        value: serde_json::to_value(shot)
+                            .map_err(|error| OpError::at("inverse", error.to_string()))?,
+                    },
+                }),
+                Some((next_scene, _, _)) if next_scene != scene.id => {
+                    changes.push(RestoreChange {
+                        action: RestoreAction::Move {
+                            target: RestoreTarget::Shot {
+                                shot: shot.id.clone(),
+                            },
+                            parent: RestoreParent::Shots {
+                                scene: scene.id.clone(),
+                            },
+                            index,
+                        },
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    for scene in &before.scenes {
+        let Some(next_scene) = after
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene.id)
+        else {
             continue;
         };
-        diff_fields(
-            shot,
-            next,
-            RestoreTarget::Shot {
-                shot: shot.id.clone(),
-            },
-            &["takes", "refs"],
-            changes,
-        )?;
-        diff_refs(
-            &shot.refs,
-            &next.refs,
-            RefTarget::Shot {
-                shot: shot.id.clone(),
-            },
-            changes,
-        );
-        diff_takes(shot, next, changes)?;
+        let before_stable: Vec<_> = scene
+            .shots
+            .iter()
+            .filter(|shot| shot_entry(after, &shot.id).is_some_and(|(next, _, _)| next == scene.id))
+            .map(|shot| shot.id.as_str())
+            .collect();
+        let after_stable: Vec<_> = next_scene
+            .shots
+            .iter()
+            .filter(|shot| {
+                shot_entry(before, &shot.id).is_some_and(|(previous, _, _)| previous == scene.id)
+            })
+            .map(|shot| shot.id.as_str())
+            .collect();
+        if before_stable != after_stable {
+            for (index, shot) in scene.shots.iter().enumerate() {
+                if after_stable.contains(&shot.id.as_str()) {
+                    changes.push(RestoreChange {
+                        action: RestoreAction::Move {
+                            target: RestoreTarget::Shot {
+                                shot: shot.id.clone(),
+                            },
+                            parent: RestoreParent::Shots {
+                                scene: scene.id.clone(),
+                            },
+                            index,
+                        },
+                    });
+                }
+            }
+        }
     }
+
+    for scene in &before.scenes {
+        for shot in &scene.shots {
+            let Some((_, _, next)) = shot_entry(after, &shot.id) else {
+                continue;
+            };
+            diff_shot(shot, next, changes)?;
+        }
+    }
+    Ok(())
+}
+
+fn shot_entry<'a>(project: &'a Project, wanted: &str) -> Option<(&'a str, usize, &'a Shot)> {
+    project.scenes.iter().find_map(|scene| {
+        scene
+            .shots
+            .iter()
+            .enumerate()
+            .find(|(_, shot)| shot.id == wanted)
+            .map(|(index, shot)| (scene.id.as_str(), index, shot))
+    })
+}
+
+fn diff_shot(shot: &Shot, next: &Shot, changes: &mut Vec<RestoreChange>) -> Result<(), OpError> {
+    diff_fields(
+        shot,
+        next,
+        RestoreTarget::Shot {
+            shot: shot.id.clone(),
+        },
+        &["takes", "refs"],
+        changes,
+    )?;
+    diff_refs(
+        &shot.refs,
+        &next.refs,
+        RefTarget::Shot {
+            shot: shot.id.clone(),
+        },
+        changes,
+    );
+    diff_takes(shot, next, changes)?;
     Ok(())
 }
 

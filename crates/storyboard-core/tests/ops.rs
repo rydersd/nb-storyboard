@@ -1060,6 +1060,36 @@ fn move_shot_between_scenes_inverse_is_one_move_by_id() {
 }
 
 #[test]
+fn batch_scene_lifecycle_around_cross_scene_moves_inverts_exactly() {
+    let mut project = fixture();
+    seed_unknown_fields(&mut project);
+    let original = project.clone();
+    let applied = apply(
+        &mut project,
+        &Op::Batch {
+            ops: vec![
+                Op::AddScene {
+                    id: Some("scene-batch".into()),
+                    title: "Batch".into(),
+                    index: Some(1),
+                },
+                Op::MoveShotBetweenScenes {
+                    shot: "shot-2".into(),
+                    scene: "scene-batch".into(),
+                    index: 0,
+                },
+            ],
+        },
+    )
+    .unwrap();
+    assert_eq!(applied.inverse.len(), 2);
+    for inverse in &applied.inverse {
+        apply(&mut project, inverse).unwrap();
+    }
+    assert_eq!(project, original);
+}
+
+#[test]
 fn remove_ref_unknown_names_valid_refs() {
     let mut project = fixture();
     setup_refs(&mut project);
