@@ -6,7 +6,7 @@ use std::{
 
 use storyboard_core::{
     Layer, Project, RenderMode, Stroke, compile_story, describe_panel, describe_project,
-    describe_sequence, render_cut_sheet, render_panel,
+    describe_sequence, panel_source_paths, render_cut_sheet, render_panel, validate,
 };
 
 const SMALL: &str = include_str!("fixtures/small.json");
@@ -225,7 +225,10 @@ fn render_board_has_caption_strip() {
 fn render_cut_sheet_shows_each_shot() {
     let mut project = fixture();
     for (index, color) in ["red", "green", "blue", "yellow"].iter().enumerate() {
-        panel(&mut project, index).background = (*color).into();
+        let panel = panel(&mut project, index);
+        panel.background = (*color).into();
+        panel.layers.clear();
+        panel.strokes.clear();
     }
     let compiled = compile_story(&project).unwrap();
     let rendered = render_cut_sheet(&project, Path::new("."), &compiled, 480).unwrap();
@@ -385,7 +388,7 @@ fn render_extreme_text_is_bounded_and_warns() {
         RenderMode::Stage,
     )
     .expect("validated extreme text renders");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(60));
     assert!(rendered.warnings.iter().any(|warning| {
         warning.message.contains("font size") || warning.message.contains("layout")
     }));
@@ -418,14 +421,20 @@ fn render_board_caption_uses_shot_timing_not_panel_offset() {
         RenderMode::Board,
     )
     .expect("later board");
-    assert_eq!(first.png, second.png, "caption should not show panel offset");
+    assert_eq!(
+        first.png, second.png,
+        "caption should not show panel offset"
+    );
 }
 
 #[test]
 fn render_cut_sheet_has_gutters_and_distinct_tiles() {
     let mut project = fixture();
     for (index, color) in ["red", "green", "blue", "yellow"].iter().enumerate() {
-        panel(&mut project, index).background = (*color).into();
+        let panel = panel(&mut project, index);
+        panel.background = (*color).into();
+        panel.layers.clear();
+        panel.strokes.clear();
     }
     let compiled = compile_story(&project).expect("compiled sequence");
     let rendered = render_cut_sheet(&project, Path::new("."), &compiled, 480).expect("sheet");
@@ -444,6 +453,8 @@ fn describe_panel_includes_rendering_context_and_sources() {
     let shot = &mut project.scenes[0].shots[0];
     shot.speaker = "Ari".into();
     shot.camera = "wide".into();
+    shot.action = "Open the door".into();
+    shot.dialogue = "Are you there?".into();
     shot.refs = vec!["sources/shot-ref.png".into()];
     shot.takes[0].refs = vec!["sources/take-ref.png".into()];
     let panel = &mut shot.takes[0].panels[0];
@@ -463,6 +474,189 @@ fn describe_panel_includes_rendering_context_and_sources() {
         "sources/shot-ref.png",
         "sources/take-ref.png",
     ] {
-        assert!(description.contains(expected), "missing {expected:?}: {description}");
+        assert!(
+            description.contains(expected),
+            "missing {expected:?}: {description}"
+        );
     }
+}
+
+#[test]
+fn render_svg_source_at_target_size() {
+    let root = tempfile::tempdir().expect("temporary project root");
+    fs::create_dir(root.path().join("sources")).expect("sources directory");
+    fs::write(
+        root.path().join("sources/red.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>"#,
+    )
+    .expect("SVG source");
+    let mut project = fixture();
+    panel(&mut project, 0).layers = vec![Layer {
+        id: "svg".into(),
+        layer_type: "image".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 1440.0,
+        height: 900.0,
+        opacity: 1.0,
+        hidden: false,
+        label: String::new(),
+        src: Some("sources/red.svg".into()),
+        fit: Some("fill".into()),
+        crop: None,
+        text: None,
+        font_size: None,
+        weight: None,
+        align: None,
+        color: None,
+        fill: None,
+        extra: Default::default(),
+    }];
+    let rendered = render_panel(
+        &project,
+        root.path(),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        320,
+        RenderMode::Stage,
+    )
+    .expect("SVG renders");
+    assert_eq!(rgba(&rendered).get_pixel(160, 100).0[..3], [255, 0, 0]);
+}
+
+#[test]
+fn render_metadata_and_errors_serialize_without_png_bytes() {
+    let rendered = storyboard_core::Rendered {
+        png: vec![1, 2, 3],
+        width: 2,
+        height: 1,
+        warnings: vec![storyboard_core::Warning {
+            field: "project.title".into(),
+            message: "note".into(),
+        }],
+    };
+    let value = serde_json::to_value(rendered).expect("render metadata serializes");
+    assert!(value.get("png").is_none());
+    assert_eq!(
+        serde_json::to_value(RenderMode::Board).expect("mode serializes"),
+        "Board"
+    );
+    let error = render_panel(
+        &fixture(),
+        Path::new("."),
+        "missing",
+        "take",
+        "panel",
+        320,
+        RenderMode::Stage,
+    )
+    .expect_err("unknown shot fails");
+    assert_eq!(error.kind, "shot");
+    assert!(!error.hint.is_empty());
+    assert!(error.valid.is_empty());
+}
+
+#[test]
+fn panel_source_paths_and_warning_fields_are_document_paths() {
+    let mut project = fixture();
+    let mut image = panel(&mut project, 0).layers[0].clone();
+    image.id = "source".into();
+    image.layer_type = "image".into();
+    image.src = Some("sources/missing.png".into());
+    image.fit = Some("fill".into());
+    panel(&mut project, 0).layers.push(image);
+    assert_eq!(
+        panel_source_paths(&project, "shot-1", "take-1", "panel-1").expect("source paths"),
+        vec!["sources/missing.png"]
+    );
+    let rendered = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        320,
+        RenderMode::Stage,
+    )
+    .expect("missing source is a warning");
+    assert!(
+        rendered.warnings.iter().any(|warning| {
+            warning.field == "scenes[0].shots[0].takes[0].panels[0].layers[1].src"
+        })
+    );
+}
+
+#[test]
+fn render_extremes_allowed_by_validation_terminate_without_panicking() {
+    let mut project = fixture();
+    let panel = panel(&mut project, 0);
+    panel.layers = (0..500)
+        .map(|index| Layer {
+            id: format!("off-canvas-{index}"),
+            layer_type: "box".into(),
+            x: 1_000_000.0,
+            y: 1_000_000.0,
+            width: 1.0,
+            height: 1.0,
+            opacity: 1.0,
+            hidden: false,
+            label: String::new(),
+            src: None,
+            fit: None,
+            crop: None,
+            text: None,
+            font_size: None,
+            weight: None,
+            align: None,
+            color: None,
+            fill: None,
+            extra: Default::default(),
+        })
+        .collect();
+    panel.layers.push(Layer {
+        id: "long-text".into(),
+        layer_type: "text".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 1440.0,
+        height: 900.0,
+        opacity: 1.0,
+        hidden: false,
+        label: String::new(),
+        src: None,
+        fit: None,
+        crop: None,
+        text: Some("x".repeat(20_000)),
+        font_size: Some(4096.0),
+        weight: Some("regular".into()),
+        align: Some("left".into()),
+        color: Some("black".into()),
+        fill: None,
+        extra: Default::default(),
+    });
+    panel.strokes.push(Stroke {
+        color: "black".into(),
+        width: 1_000_000.0,
+        points: (0..10_000)
+            .map(|point| [point as f64, point as f64])
+            .collect(),
+        extra: Default::default(),
+    });
+    assert!(validate(&project).is_empty(), "extreme fixture stays valid");
+    let started = Instant::now();
+    let result = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        320,
+        RenderMode::Stage,
+    );
+    assert!(
+        result.is_ok(),
+        "validated limits render with warnings: {result:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
 }

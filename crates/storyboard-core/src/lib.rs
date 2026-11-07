@@ -14,7 +14,9 @@ pub use compile::{
     CompileError, CompileWarning, Compiled, CompiledItem, Sample, compile_active, compile_cut,
     compile_story, sample,
 };
-pub use describe::{DescribeError, describe_panel, describe_project, describe_sequence};
+pub use describe::{
+    DescribeError, describe_panel, describe_project, describe_sequence, panel_source_paths,
+};
 pub use model::*;
 pub use ops::{Applied, Op, OpError, OpIssue, Patch, RefTarget, RestoreChange, apply};
 #[cfg(feature = "render")]
