@@ -1,6 +1,6 @@
 use storyboard_core::{
-    Clip, ClipSource, Cut, CutSource, ExtraFields, Project, ShotSource, compile_active,
-    compile_cut, compile_story, sample, validate,
+    Clip, ClipSource, CompileError, Cut, CutSource, ExtraFields, Panel, Project, ShotSource,
+    compile_active, compile_cut, compile_story, sample, validate,
 };
 
 const SMALL: &str = include_str!("fixtures/small.json");
@@ -125,7 +125,12 @@ fn compile_cycle_is_error() {
         extra: ExtraFields::default(),
         source_extra: ExtraFields::default(),
     });
-    assert!(compile_active(&project).is_err());
+    assert_eq!(
+        compile_active(&project),
+        Err(CompileError::Cycle {
+            cuts: vec!["cut-main".into(), "cut-alt".into(), "cut-main".into()],
+        })
+    );
 }
 
 #[test]
@@ -241,4 +246,191 @@ fn compile_empty_story_and_cut_are_zero_frames() {
     project.cuts = vec![cut("empty", Vec::new())];
     assert_eq!(compile_story(&project).unwrap().frames, 0);
     assert_eq!(compile_cut(&project, "empty").unwrap().frames, 0);
+}
+
+fn trimmed_nested_cuts(depth: usize, width: usize) -> Project {
+    let mut project = fixture();
+    project.cuts.clear();
+    for level in (0..depth).rev() {
+        let clips = (0..width)
+            .map(|index| {
+                let mut clip = if level + 1 == depth {
+                    shot_clip(format!("clip-{level}-{index}"), "shot-1")
+                } else {
+                    cut_clip(
+                        format!("clip-{level}-{index}"),
+                        &format!("cut-{}", level + 1),
+                    )
+                };
+                clip.out_frame = Some(1);
+                clip
+            })
+            .collect();
+        project.cuts.insert(0, cut(format!("cut-{level}"), clips));
+    }
+    project.active_cut = Some("cut-0".into());
+    project
+}
+
+#[test]
+fn compile_work_limit_bounds_trimmed_nested_cuts() {
+    let error = compile_active(&trimmed_nested_cuts(20, 1000)).unwrap_err();
+    assert!(
+        matches!(error, CompileError::Limit { ref field, .. } if field == "compile work"),
+        "expected a bounded-work error, got {error:?}"
+    );
+}
+
+#[test]
+fn compile_cycle_precedes_nesting_limit() {
+    let mut project = nested_cuts(25);
+    project.cuts.last_mut().unwrap().clips[0] = cut_clip("cycle-back", "cut-0");
+    let error = compile_active(&project).unwrap_err();
+    assert!(
+        matches!(error, CompileError::Cycle { .. }),
+        "cycle must win over depth: {error:?}"
+    );
+}
+
+#[test]
+fn validate_reports_cut_cycles() {
+    let mut project = fixture();
+    project.cuts = vec![cut("cycle", vec![cut_clip("cycle-clip", "cycle")])];
+    let issues = validate(&project);
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.field == "cuts[0].compile" && issue.message.contains("cycle")),
+        "issues: {issues:?}"
+    );
+}
+
+#[test]
+fn validate_collects_duration_limit_after_unknown_reference() {
+    let mut project = fixture();
+    project.scenes[0].shots[0].duration = 3600.0;
+    project.cuts = vec![cut(
+        "problem",
+        std::iter::once(shot_clip("missing", "no-such-shot"))
+            .chain((0..11).map(|index| shot_clip(format!("long-{index}"), "shot-1")))
+            .collect(),
+    )];
+    let issues = validate(&project);
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.field == "cuts[0].clips[0].source.shot"),
+        "issues: {issues:?}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.field == "cuts[0].compile" && issue.message.contains("10 hours")),
+        "issues: {issues:?}"
+    );
+}
+
+#[test]
+fn compile_warnings_are_deduped_and_bounded() {
+    let compiled = compile_active(&trimmed_nested_cuts(3, 300)).unwrap();
+    assert!(
+        compiled.warnings.len() <= 1_001,
+        "warning output must be capped: {} warnings",
+        compiled.warnings.len()
+    );
+    assert_eq!(
+        compiled
+            .warnings
+            .iter()
+            .filter(|warning| warning.field == "compile.warnings")
+            .count(),
+        1,
+        "suppressed warnings need one summary: {:?}",
+        compiled.warnings
+    );
+}
+
+#[test]
+fn compile_clip_take_overrides_the_selected_take() {
+    let mut project = fixture();
+    project.scenes[0].shots[0].selected_take = "take-2".into();
+    project.cuts = vec![cut(
+        "explicit-take",
+        vec![Clip {
+            source: ClipSource::Shot(ShotSource {
+                shot: "shot-1".into(),
+                take: Some("take-1".into()),
+                extra: ExtraFields::default(),
+                source_extra: ExtraFields::default(),
+            }),
+            ..shot_clip("explicit", "shot-1")
+        }],
+    )];
+    assert_eq!(compile_cut(&project, "explicit-take").unwrap().items[0].take, "take-1");
+}
+
+#[test]
+fn compile_sample_reports_non_zero_offset_panel_and_clip() {
+    let mut project = fixture();
+    project.scenes[1].shots[0].takes[0].panels.push(Panel {
+        id: "panel-later".into(),
+        time: 0.5,
+        title: String::new(),
+        direction: String::new(),
+        background: String::new(),
+        layers: Vec::new(),
+        strokes: Vec::new(),
+        extra: ExtraFields::default(),
+    });
+    project.cuts[1].clips[0].in_frame = 5;
+    let compiled = compile_cut(&project, "cut-alt").unwrap();
+    assert_eq!(compiled.items[0].clip.as_deref(), Some("clip-3"));
+    let sampled = sample(&compiled, 7).unwrap();
+    assert_eq!(sampled.offset, 12);
+    assert_eq!(sampled.panel, Some("panel-later"));
+}
+
+#[test]
+fn compile_duration_limit_accepts_ten_hours_and_rejects_ten_hours_plus_one_second() {
+    let mut project = fixture();
+    project.scenes[0].shots[0].duration = 3600.0;
+    project.cuts = vec![cut(
+        "duration",
+        (0..10)
+            .map(|index| shot_clip(format!("ten-hours-{index}"), "shot-1"))
+            .collect(),
+    )];
+    assert_eq!(compile_cut(&project, "duration").unwrap().frames, 864_000);
+    project.cuts[0]
+        .clips
+        .push(shot_clip("one-second-more", "shot-2"));
+    assert!(matches!(
+        compile_cut(&project, "duration"),
+        Err(CompileError::Limit { ref field, .. }) if field == "sequence duration"
+    ));
+}
+
+#[test]
+fn validate_reports_story_duration_limit() {
+    let mut project = fixture();
+    project.scenes[0].shots[0].duration = 3600.0;
+    project.scenes[0].shots[1].duration = 3600.0;
+    project.scenes[1].shots[0].duration = 3600.0;
+    project.scenes[1].shots[1].duration = 3600.0;
+    let issues = validate(&project);
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.field == "story.compile" && issue.message.contains("10 hours")),
+        "issues: {issues:?}"
+    );
+}
+
+#[test]
+fn compile_rounds_shot_duration_to_nearest_frame() {
+    let mut project = fixture();
+    project.scenes.truncate(1);
+    project.scenes[0].shots.truncate(1);
+    project.scenes[0].shots[0].duration = 1.5 / 24.0;
+    assert_eq!(compile_story(&project).unwrap().frames, 2);
 }

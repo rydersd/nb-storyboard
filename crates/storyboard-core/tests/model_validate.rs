@@ -90,6 +90,22 @@ fn model_writes_id_first_and_omits_empty() {
 }
 
 #[test]
+fn model_keeps_unknown_compaction_marker_key() {
+    let mut project = fixture();
+    project.extra.insert(
+        "__nb_storyboard_compact_stroke_points__".into(),
+        serde_json::json!([1, 2, 3]),
+    );
+    let written = project.to_pretty_json().unwrap();
+    let value: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(
+        value["__nb_storyboard_compact_stroke_points__"],
+        serde_json::json!([1, 2, 3])
+    );
+    assert!(!value.get("points").is_some_and(serde_json::Value::is_array));
+}
+
+#[test]
 fn model_preserves_large_unknown_numbers_in_tagged_objects() {
     let numbers = [
         "1234567890123456789",
