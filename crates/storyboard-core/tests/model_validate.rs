@@ -75,12 +75,69 @@ fn model_keeps_unknown_fields_everywhere() {
 #[test]
 fn model_writes_id_first_and_omits_empty() {
     let project = fixture();
-    let written = serde_json::to_string_pretty(&project).unwrap();
+    let written = project.to_pretty_json().unwrap();
     let scene = written.find("\"id\": \"scene-1\"").unwrap();
-    let title = written[scene..].find("\"title\"").unwrap();
-    assert!(title > 0);
+    let title = scene + written[scene..].find("\"title\"").unwrap();
+    assert!(scene < title, "scene id must precede its title");
     assert!(!written.contains("\"action\": \"\""));
     assert!(!written.contains("\"refs\": []"));
+    assert!(!written.contains("\"layers\": []"));
+}
+
+#[test]
+fn model_strings_round_trip_byte_identically_across_repeated_saves() {
+    let input = SMALL.replace("\"Small\"", "\"Café — see [1, 2] and [3 4]\"");
+    let first: Project = serde_json::from_str(&input).unwrap();
+    let once = first.to_pretty_json().unwrap();
+    let twice = serde_json::from_str::<Project>(&once)
+        .unwrap()
+        .to_pretty_json()
+        .unwrap();
+    assert_eq!(once, twice);
+    assert!(once.contains("Café — see [1, 2] and [3 4]"));
+}
+
+#[test]
+fn model_preserves_unknown_fields_in_order_with_exact_values() {
+    let input = SMALL.replacen(
+        "\"height\": 900\n  },",
+        "\"height\": 900,\n    \"future_first\": 123456789012345678901234567890,\n    \"future_second\": {\"z\": 1, \"a\": 2}\n  },",
+        1,
+    );
+    let project: Project = serde_json::from_str(&input).unwrap();
+    let written = project.to_pretty_json().unwrap();
+    let width = written.find("\"width\"").unwrap();
+    let height = written.find("\"height\"").unwrap();
+    let first = written.find("\"future_first\"").unwrap();
+    let second = written.find("\"future_second\"").unwrap();
+    assert!(width < height && height < first && first < second);
+    assert!(written.contains("123456789012345678901234567890"));
+    assert!(written.contains("\"z\": 1, \"a\": 2"));
+}
+
+#[test]
+fn model_keeps_unknown_fields_on_variant_and_nested_objects() {
+    let input = SMALL
+        .replacen(
+            "\"shot\": {\n              \"shot\": \"shot-1\"\n            }",
+            "\"shot\": {\n              \"shot\": \"shot-1\",\n              \"source_future\": 1\n            },\n            \"source_future\": 2",
+            1,
+        )
+        .replacen(
+            "\"author\": \"human\"",
+            "\"author\": {\"agent\": {\"name\": \"x\", \"future\": 3}, \"author_future\": 4}",
+            1,
+        )
+        .replacen(
+            "\"fill\": \"#222222\"",
+            "\"fill\": \"#222222\",\n                      \"layer_future\": 5",
+            1,
+        );
+    let project: Project = serde_json::from_str(&input).unwrap();
+    let written = project.to_pretty_json().unwrap();
+    for field in ["source_future", "author_future", "\"future\": 3", "layer_future"] {
+        assert!(written.contains(field), "missing {field}: {written}");
+    }
 }
 
 #[test]
@@ -118,12 +175,25 @@ fn validate_limit_scenes() {
 #[test]
 fn validate_limit_shots() {
     let mut project = fixture();
-    project.scenes[0].shots =
-        std::iter::repeat_n(project.scenes[0].shots[0].clone(), 2001).collect();
+    let shot = project.scenes[0].shots[0].clone();
+    project.scenes[0].shots = (0..1001)
+        .map(|index| {
+            let mut shot = shot.clone();
+            shot.id = format!("first-{index}");
+            shot
+        })
+        .collect();
+    project.scenes[1].shots = (0..1000)
+        .map(|index| {
+            let mut shot = shot.clone();
+            shot.id = format!("second-{index}");
+            shot
+        })
+        .collect();
     assert!(
         validate(&project)
             .iter()
-            .any(|issue| issue.field.contains("shots"))
+            .any(|issue| issue.field == "shots")
     );
 }
 
@@ -180,6 +250,20 @@ fn validate_limit_format() {
 }
 
 #[test]
+fn validate_format_minimum_and_positions_limit() {
+    let mut project = fixture();
+    project.format.width = 0;
+    project.layout.positions.get_mut("shot-1").unwrap().x = 100_001.0;
+    let issues = validate(&project);
+    assert!(issues.iter().any(|issue| issue.field == "format.width"));
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.field == "layout.positions.shot-1.x")
+    );
+}
+
+#[test]
 fn validate_limit_geometry() {
     let mut project = fixture();
     project.scenes[0].shots[0].takes[0].panels[0].layers[0].x = 1_000_001.0;
@@ -198,6 +282,51 @@ fn validate_limit_text() {
         validate(&project)
             .iter()
             .any(|issue| issue.field.ends_with("action"))
+    );
+}
+
+#[test]
+fn validate_text_and_paths_count_characters_not_bytes() {
+    let mut project = fixture();
+    project.title = "é".repeat(20_000);
+    project.scenes[0].title = "é".repeat(20_000);
+    project.scenes[0].shots[0].refs = vec!["é".repeat(1_000)];
+    let issues = validate(&project);
+    assert!(!issues.iter().any(|issue| issue.field == "title"));
+    assert!(!issues.iter().any(|issue| issue.field == "scenes[0].title"));
+    assert!(!issues.iter().any(|issue| issue.field == "scenes[0].shots[0].refs[0]"));
+}
+
+#[test]
+fn validate_every_text_field_and_crop_geometry() {
+    let mut project = fixture();
+    project.title = "x".repeat(20_001);
+    project.scenes[0].title = "x".repeat(20_001);
+    let layer = &mut project.scenes[0].shots[0].takes[0].panels[0].layers[0];
+    layer.crop = Some(storyboard_core::Crop {
+        x: 0.0,
+        y: 0.0,
+        width: 1_000_001.0,
+        height: 1.0,
+        extra: Default::default(),
+    });
+    let issues = validate(&project);
+    assert!(issues.iter().any(|issue| issue.field == "title"));
+    assert!(issues.iter().any(|issue| issue.field == "scenes[0].title"));
+    assert!(issues.iter().any(|issue| issue.field.ends_with("crop.width")));
+}
+
+#[test]
+fn validate_ids_and_paths_have_hard_limits() {
+    let mut project = fixture();
+    project.scenes[0].id = "x".repeat(161);
+    project.scenes[0].shots[0].refs = vec!["a".repeat(1001)];
+    let issues = validate(&project);
+    assert!(issues.iter().any(|issue| issue.field == "scenes[0].id"));
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.field == "scenes[0].shots[0].refs[0]")
     );
 }
 
@@ -226,4 +355,85 @@ fn validate_limit_author_name() {
             .iter()
             .any(|issue| issue.field.ends_with("author.agent.name"))
     );
+}
+
+#[test]
+fn stroke_points_stay_on_one_line_at_any_length() {
+    let mut project = fixture();
+    project.scenes[0].shots[0].takes[0].panels[0].strokes[0].points =
+        (0..100).map(|value| [value as f64, value as f64]).collect();
+    let written = project.to_pretty_json().unwrap();
+    let points = written
+        .lines()
+        .find(|line| line.contains("\"points\""))
+        .expect("points line");
+    assert!(points.contains("[99.0,99.0]"));
+}
+
+#[test]
+fn validate_references_and_reference_options() {
+    let mut project: Project = serde_json::from_str(&SMALL.replace(
+        "\"pin\": \"panel:shot-1/take-1/panel-1\"",
+        "\"pin\": \"panel:shot-1/take-1/missing\"",
+    ))
+    .unwrap();
+    project.scenes[0].shots[0].selected_take.clear();
+    if let storyboard_core::ClipSource::Shot(source) = &mut project.cuts[0].clips[0].source {
+        source.take = Some("take-3".into());
+    }
+    project.stickies[0].reply_to = Some("missing-sticky".into());
+    project.cuts[0].clips[1].source = storyboard_core::ClipSource::Cut(storyboard_core::CutSource {
+        cut: "missing-cut".into(),
+        extra: Default::default(),
+    });
+    project.active_cut = Some("missing-active".into());
+    let issues = validate(&project);
+    for field in [
+        "scenes[0].shots[0].selected_take",
+        "cuts[0].clips[0].source.shot.take",
+        "stickies[0].pin",
+        "stickies[0].reply_to",
+        "cuts[0].clips[1].source.cut",
+        "active_cut",
+    ] {
+        let issue = issues.iter().find(|issue| issue.field == field).expect(field);
+        assert!(!issue.valid.is_empty(), "{field} must name valid options");
+    }
+}
+
+#[test]
+fn validate_utc_colors_and_required_layer_values() {
+    let mut project = fixture();
+    project.stickies[0].created = "2026-11-07T00:00:00-08:00".into();
+    let panel = &mut project.scenes[0].shots[0].takes[0].panels[0];
+    panel.strokes[0].color.clear();
+    panel.layers[0].fill = Some(String::new());
+    panel.layers[0].layer_type = "image".into();
+    panel.layers[0].src = None;
+    let issues = validate(&project);
+    for field in [
+        "stickies[0].created",
+        "scenes[0].shots[0].takes[0].panels[0].strokes[0].color",
+        "scenes[0].shots[0].takes[0].panels[0].layers[0].fill",
+        "scenes[0].shots[0].takes[0].panels[0].layers[0].src",
+    ] {
+        assert!(issues.iter().any(|issue| issue.field == field), "missing {field}");
+    }
+}
+
+#[test]
+fn validate_clip_bounds_slot_opacity_and_size() {
+    let mut project = fixture();
+    let clip = &mut project.cuts[0].clips[0];
+    clip.in_frame = 10;
+    clip.out_frame = Some(9);
+    clip.slot = Some(0);
+    let layer = &mut project.scenes[0].shots[0].takes[0].panels[0].layers[0];
+    layer.opacity = 1.1;
+    layer.width = -1.0;
+    layer.height = -1.0;
+    let issues = validate(&project);
+    for suffix in [".in", ".slot", ".opacity", ".width", ".height"] {
+        assert!(issues.iter().any(|issue| issue.field.ends_with(suffix)), "missing {suffix}");
+    }
 }
