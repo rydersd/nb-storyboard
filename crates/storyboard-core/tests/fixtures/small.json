@@ -53,8 +53,7 @@
               "panels": [
                 {
                   "id": "panel-2",
-                  "time": 0.0,
-                  "layers": []
+                  "time": 0.0
                 }
               ]
             }
@@ -72,8 +71,7 @@
               "panels": [
                 {
                   "id": "panel-3",
-                  "time": 0.0,
-                  "layers": []
+                  "time": 0.0
                 }
               ]
             }
@@ -97,8 +95,7 @@
               "panels": [
                 {
                   "id": "panel-4",
-                  "time": 0.0,
-                  "layers": []
+                  "time": 0.0
                 }
               ]
             }
@@ -116,8 +113,7 @@
               "panels": [
                 {
                   "id": "panel-5",
-                  "time": 0.0,
-                  "layers": []
+                  "time": 0.0
                 }
               ]
             }

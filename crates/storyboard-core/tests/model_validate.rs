@@ -103,8 +103,13 @@ fn model_preserves_unknown_fields_in_order_with_exact_values() {
         "\"height\": 900\n  },",
         "\"height\": 900,\n    \"future_first\": 123456789012345678901234567890,\n    \"future_second\": {\"z\": 1, \"a\": 2}\n  },",
         1,
-    );
+    )
+    .replacen("\"x\": 0.0", "\"x\": 1.25", 1);
     let project: Project = serde_json::from_str(&input).unwrap();
+    assert_eq!(
+        project.scenes[0].shots[0].takes[0].panels[0].layers[0].x,
+        1.25
+    );
     let written = project.to_pretty_json().unwrap();
     let width = written.find("\"width\"").unwrap();
     let height = written.find("\"height\"").unwrap();
@@ -112,7 +117,9 @@ fn model_preserves_unknown_fields_in_order_with_exact_values() {
     let second = written.find("\"future_second\"").unwrap();
     assert!(width < height && height < first && first < second);
     assert!(written.contains("123456789012345678901234567890"));
-    assert!(written.contains("\"z\": 1, \"a\": 2"));
+    let written: serde_json::Value = serde_json::from_str(&written).unwrap();
+    let nested = written["format"]["future_second"].as_object().unwrap();
+    assert_eq!(nested.keys().collect::<Vec<_>>(), vec!["z", "a"]);
 }
 
 #[test]
@@ -130,12 +137,24 @@ fn model_keeps_unknown_fields_on_variant_and_nested_objects() {
         )
         .replacen(
             "\"fill\": \"#222222\"",
-            "\"fill\": \"#222222\",\n                      \"layer_future\": 5",
+            "\"fill\": \"#222222\",\n                      \"crop\": {\"x\": 0.0, \"y\": 0.0, \"width\": 1.0, \"height\": 1.0, \"crop_future\": 6},\n                      \"layer_future\": 5",
+            1,
+        )
+        .replacen(
+            "\"cut\": {\n              \"cut\": \"cut-alt\"\n            }",
+            "\"cut\": {\n              \"cut\": \"cut-alt\",\n              \"cut_source_future\": 7\n            }",
             1,
         );
     let project: Project = serde_json::from_str(&input).unwrap();
     let written = project.to_pretty_json().unwrap();
-    for field in ["source_future", "author_future", "\"future\": 3", "layer_future"] {
+    for field in [
+        "source_future",
+        "author_future",
+        "\"future\": 3",
+        "layer_future",
+        "crop_future",
+        "cut_source_future",
+    ] {
         assert!(written.contains(field), "missing {field}: {written}");
     }
 }
@@ -294,7 +313,11 @@ fn validate_text_and_paths_count_characters_not_bytes() {
     let issues = validate(&project);
     assert!(!issues.iter().any(|issue| issue.field == "title"));
     assert!(!issues.iter().any(|issue| issue.field == "scenes[0].title"));
-    assert!(!issues.iter().any(|issue| issue.field == "scenes[0].shots[0].refs[0]"));
+    assert!(
+        !issues
+            .iter()
+            .any(|issue| issue.field == "scenes[0].shots[0].refs[0]")
+    );
 }
 
 #[test]
@@ -313,7 +336,11 @@ fn validate_every_text_field_and_crop_geometry() {
     let issues = validate(&project);
     assert!(issues.iter().any(|issue| issue.field == "title"));
     assert!(issues.iter().any(|issue| issue.field == "scenes[0].title"));
-    assert!(issues.iter().any(|issue| issue.field.ends_with("crop.width")));
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.field.ends_with("crop.width"))
+    );
 }
 
 #[test]
@@ -349,6 +376,7 @@ fn validate_limit_author_name() {
             name: "x".repeat(201),
             extra: Default::default(),
         },
+        extra: Default::default(),
     };
     assert!(
         validate(&project)
@@ -382,10 +410,12 @@ fn validate_references_and_reference_options() {
         source.take = Some("take-3".into());
     }
     project.stickies[0].reply_to = Some("missing-sticky".into());
-    project.cuts[0].clips[1].source = storyboard_core::ClipSource::Cut(storyboard_core::CutSource {
-        cut: "missing-cut".into(),
-        extra: Default::default(),
-    });
+    project.cuts[0].clips[1].source =
+        storyboard_core::ClipSource::Cut(storyboard_core::CutSource {
+            cut: "missing-cut".into(),
+            extra: Default::default(),
+            source_extra: Default::default(),
+        });
     project.active_cut = Some("missing-active".into());
     let issues = validate(&project);
     for field in [
@@ -396,7 +426,10 @@ fn validate_references_and_reference_options() {
         "cuts[0].clips[1].source.cut",
         "active_cut",
     ] {
-        let issue = issues.iter().find(|issue| issue.field == field).expect(field);
+        let issue = issues
+            .iter()
+            .find(|issue| issue.field == field)
+            .expect(field);
         assert!(!issue.valid.is_empty(), "{field} must name valid options");
     }
 }
@@ -408,16 +441,22 @@ fn validate_utc_colors_and_required_layer_values() {
     let panel = &mut project.scenes[0].shots[0].takes[0].panels[0];
     panel.strokes[0].color.clear();
     panel.layers[0].fill = Some(String::new());
-    panel.layers[0].layer_type = "image".into();
-    panel.layers[0].src = None;
+    let mut image = panel.layers[0].clone();
+    image.id = "image-layer".into();
+    image.layer_type = "image".into();
+    image.src = None;
+    panel.layers.push(image);
     let issues = validate(&project);
     for field in [
         "stickies[0].created",
         "scenes[0].shots[0].takes[0].panels[0].strokes[0].color",
         "scenes[0].shots[0].takes[0].panels[0].layers[0].fill",
-        "scenes[0].shots[0].takes[0].panels[0].layers[0].src",
+        "scenes[0].shots[0].takes[0].panels[0].layers[1].src",
     ] {
-        assert!(issues.iter().any(|issue| issue.field == field), "missing {field}");
+        assert!(
+            issues.iter().any(|issue| issue.field == field),
+            "missing {field}"
+        );
     }
 }
 
@@ -434,6 +473,9 @@ fn validate_clip_bounds_slot_opacity_and_size() {
     layer.height = -1.0;
     let issues = validate(&project);
     for suffix in [".in", ".slot", ".opacity", ".width", ".height"] {
-        assert!(issues.iter().any(|issue| issue.field.ends_with(suffix)), "missing {suffix}");
+        assert!(
+            issues.iter().any(|issue| issue.field.ends_with(suffix)),
+            "missing {suffix}"
+        );
     }
 }

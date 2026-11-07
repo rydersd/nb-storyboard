@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::{Author, ClipSource, Layer, Project, ids::is_valid_id};
+use crate::{Author, ClipSource, Layer, Pin, Project, ids::is_valid_id};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationIssue {
@@ -48,6 +48,7 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
         ));
     }
     limit(&mut issues, "scenes", project.scenes.len(), 500);
+    text(&mut issues, "title", &project.title);
     dimension(&mut issues, "format.width", project.format.width);
     dimension(&mut issues, "format.height", project.format.height);
 
@@ -68,12 +69,7 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
             &format!("{path}.id"),
             &scene.id,
         );
-        limit(
-            &mut issues,
-            format!("{path}.shots"),
-            scene.shots.len(),
-            2000,
-        );
+        text(&mut issues, &format!("{path}.title"), &scene.title);
         for (shot_index, shot) in scene.shots.iter().enumerate() {
             let path = format!("{path}.shots[{shot_index}]");
             id(&mut issues, &mut shot_ids, &format!("{path}.id"), &shot.id);
@@ -97,14 +93,6 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
                 ));
             }
             limit(&mut issues, format!("{path}.takes"), shot.takes.len(), 100);
-            if !shot.selected_take.is_empty()
-                && !shot.takes.iter().any(|take| take.id == shot.selected_take)
-            {
-                issues.push(ValidationIssue::new(
-                    format!("{path}.selected_take"),
-                    "selected take does not belong to this shot",
-                ));
-            }
             paths(&mut issues, &format!("{path}.refs"), &shot.refs);
             for (take_index, take) in shot.takes.iter().enumerate() {
                 let path = format!("{path}.takes[{take_index}]");
@@ -144,7 +132,7 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
                     }
                     for (stroke_index, stroke) in panel.strokes.iter().enumerate() {
                         let path = format!("{path}.strokes[{stroke_index}]");
-                        color(&mut issues, &format!("{path}.color"), &stroke.color);
+                        required_color(&mut issues, &format!("{path}.color"), &stroke.color);
                         geometry(&mut issues, &format!("{path}.width"), stroke.width);
                         for (point_index, point) in stroke.points.iter().enumerate() {
                             geometry(
@@ -164,6 +152,24 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
         }
     }
 
+    limit(&mut issues, "shots", shot_ids.len(), 2000);
+    for (scene_index, scene) in project.scenes.iter().enumerate() {
+        for (shot_index, shot) in scene.shots.iter().enumerate() {
+            if shot.selected_take.is_empty()
+                || !shot.takes.iter().any(|take| take.id == shot.selected_take)
+            {
+                let valid: HashSet<String> =
+                    shot.takes.iter().map(|take| take.id.clone()).collect();
+                reference(
+                    &mut issues,
+                    format!("scenes[{scene_index}].shots[{shot_index}].selected_take"),
+                    "selected take must be a non-empty take belonging to this shot",
+                    &valid,
+                );
+            }
+        }
+    }
+
     limit(&mut issues, "cuts", project.cuts.len(), 100);
     for (cut_index, cut) in project.cuts.iter().enumerate() {
         let path = format!("cuts[{cut_index}]");
@@ -173,21 +179,54 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
         for (clip_index, clip) in cut.clips.iter().enumerate() {
             let path = format!("{path}.clips[{clip_index}]");
             id(&mut issues, &mut clip_ids, &format!("{path}.id"), &clip.id);
+            if let Some(out_frame) = clip.out_frame
+                && clip.in_frame > out_frame
+            {
+                issues.push(ValidationIssue::new(
+                    format!("{path}.in"),
+                    "in must be less than or equal to out",
+                ));
+            }
+            if clip.slot.is_some_and(|slot| slot == 0) {
+                issues.push(ValidationIssue::new(
+                    format!("{path}.slot"),
+                    "slot must be greater than zero",
+                ));
+            }
             match &clip.source {
                 ClipSource::Shot(source) => {
                     if !shot_ids.contains(&source.shot) {
-                        issues.push(ValidationIssue::new(
+                        reference(
+                            &mut issues,
                             format!("{path}.source.shot"),
                             "unknown shot",
-                        ));
+                            &shot_ids,
+                        );
                     }
-                    if let Some(take) = &source.take
-                        && !take_ids.contains(take)
-                    {
-                        issues.push(ValidationIssue::new(
-                            format!("{path}.source.shot.take"),
-                            "unknown take",
-                        ));
+                    if let Some(take) = &source.take {
+                        let belongs = project
+                            .scenes
+                            .iter()
+                            .flat_map(|scene| &scene.shots)
+                            .find(|shot| shot.id == source.shot)
+                            .is_some_and(|shot| {
+                                shot.takes.iter().any(|candidate| candidate.id == *take)
+                            });
+                        if !belongs {
+                            let valid: HashSet<String> = project
+                                .scenes
+                                .iter()
+                                .flat_map(|scene| &scene.shots)
+                                .find(|shot| shot.id == source.shot)
+                                .map(|shot| shot.takes.iter().map(|take| take.id.clone()).collect())
+                                .unwrap_or_default();
+                            reference(
+                                &mut issues,
+                                format!("{path}.source.shot.take"),
+                                "take does not belong to shot",
+                                &valid,
+                            );
+                        }
                     }
                 }
                 ClipSource::Cut(source)
@@ -197,10 +236,12 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
                             .iter()
                             .any(|candidate| candidate.id == source.cut) =>
                 {
-                    issues.push(ValidationIssue::new(
+                    reference(
+                        &mut issues,
                         format!("{path}.source.cut"),
                         "unknown cut",
-                    ));
+                        &cut_ids,
+                    );
                 }
                 ClipSource::Cut(_) => {}
             }
@@ -209,7 +250,7 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
     if let Some(active_cut) = &project.active_cut
         && !project.cuts.iter().any(|cut| &cut.id == active_cut)
     {
-        issues.push(ValidationIssue::new("active_cut", "unknown cut"));
+        reference(&mut issues, "active_cut", "unknown cut", &cut_ids);
     }
 
     for (sticky_index, sticky) in project.stickies.iter().enumerate() {
@@ -228,7 +269,7 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
                 &["note", "todo", "question"],
             ));
         }
-        if let Author::Agent { agent } = &sticky.author
+        if let Author::Agent { agent, .. } = &sticky.author
             && agent.name.len() > 200
         {
             issues.push(ValidationIssue::new(
@@ -236,14 +277,36 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
                 "author name may not exceed 200 bytes",
             ));
         }
-        if OffsetDateTime::parse(&sticky.created, &Rfc3339).is_err() {
+        if OffsetDateTime::parse(&sticky.created, &Rfc3339).is_err()
+            || !(sticky.created.ends_with('Z') || sticky.created.ends_with("+00:00"))
+        {
             issues.push(ValidationIssue::new(
                 format!("{path}.created"),
                 "created must be an RFC 3339 UTC timestamp",
             ));
         }
-        if !valid_pin(&sticky.pin.0) {
-            issues.push(ValidationIssue::new(format!("{path}.pin"), "invalid pin"));
+        validate_pin(
+            &mut issues,
+            &format!("{path}.pin"),
+            &sticky.pin,
+            project,
+            &scene_ids,
+            &shot_ids,
+            &take_ids,
+            &panel_ids,
+            &layer_ids,
+            &cut_ids,
+            &clip_ids,
+        );
+        if let Some(reply_to) = &sticky.reply_to
+            && !sticky_ids.contains(reply_to)
+        {
+            reference(
+                &mut issues,
+                format!("{path}.reply_to"),
+                "unknown sticky",
+                &sticky_ids,
+            );
         }
     }
     for (id, position) in &project.layout.positions {
@@ -253,8 +316,8 @@ pub fn validate(project: &Project) -> Vec<ValidationIssue> {
                 "invalid position id",
             ));
         }
-        geometry(&mut issues, &format!("layout.positions.{id}.x"), position.x);
-        geometry(&mut issues, &format!("layout.positions.{id}.y"), position.y);
+        position_coordinate(&mut issues, &format!("layout.positions.{id}.x"), position.x);
+        position_coordinate(&mut issues, &format!("layout.positions.{id}.y"), position.y);
     }
     issues
 }
@@ -295,7 +358,7 @@ fn id(issues: &mut Vec<ValidationIssue>, seen: &mut HashSet<String>, field: &str
     }
 }
 fn text(issues: &mut Vec<ValidationIssue>, field: &str, value: &str) {
-    if value.len() > 20_000 {
+    if value.chars().count() > 20_000 {
         issues.push(ValidationIssue::new(
             field,
             "text may not exceed 20000 characters",
@@ -311,7 +374,7 @@ fn paths(issues: &mut Vec<ValidationIssue>, field: &str, values: &[String]) {
 }
 fn valid_path(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 1000
+        && value.chars().count() <= 1000
         && !value.starts_with('/')
         && !value.contains(':')
         && !value.contains('\\')
@@ -326,8 +389,24 @@ fn geometry(issues: &mut Vec<ValidationIssue>, field: &str, value: f64) {
         ));
     }
 }
+fn position_coordinate(issues: &mut Vec<ValidationIssue>, field: &str, value: f64) {
+    if !value.is_finite() || value.abs() > 100_000.0 {
+        issues.push(ValidationIssue::new(
+            field,
+            "position must be finite and within 100000",
+        ));
+    }
+}
 fn color(issues: &mut Vec<ValidationIssue>, field: &str, value: &str) {
     if !value.is_empty() && !is_css_color(value) {
+        issues.push(ValidationIssue::new(
+            field,
+            "color must parse as a CSS color",
+        ));
+    }
+}
+fn required_color(issues: &mut Vec<ValidationIssue>, field: &str, value: &str) {
+    if value.is_empty() || !is_css_color(value) {
         issues.push(ValidationIssue::new(
             field,
             "color must parse as a CSS color",
@@ -345,17 +424,30 @@ fn validate_layer(issues: &mut Vec<ValidationIssue>, path: &str, layer: &Layer) 
             &["image", "text", "solid", "box"],
         ));
     }
-    for (name, value) in [
-        ("x", layer.x),
-        ("y", layer.y),
-        ("width", layer.width),
-        ("height", layer.height),
-        ("opacity", layer.opacity),
-    ] {
+    for (name, value) in [("x", layer.x), ("y", layer.y)] {
         geometry(issues, &format!("{path}.{name}"), value);
     }
+    for (name, value) in [("width", layer.width), ("height", layer.height)] {
+        if !value.is_finite() || !(0.0..=1_000_000.0).contains(&value) {
+            issues.push(ValidationIssue::new(
+                format!("{path}.{name}"),
+                "size must be finite and from 0 to 1000000",
+            ));
+        }
+    }
+    if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
+        issues.push(ValidationIssue::new(
+            format!("{path}.opacity"),
+            "opacity must be from 0 to 1",
+        ));
+    }
     text(issues, &format!("{path}.label"), &layer.label);
-    if let Some(src) = &layer.src
+    if layer.layer_type == "image" && layer.src.as_deref().is_none_or(str::is_empty) {
+        issues.push(ValidationIssue::new(
+            format!("{path}.src"),
+            "image layers require src",
+        ));
+    } else if let Some(src) = &layer.src
         && !valid_path(src)
     {
         issues.push(ValidationIssue::new(
@@ -401,27 +493,129 @@ fn validate_layer(issues: &mut Vec<ValidationIssue>, path: &str, layer: &Layer) 
             &["left", "center", "right"],
         ));
     }
+    match layer.layer_type.as_str() {
+        "text" if layer.color.as_deref().is_none_or(str::is_empty) => issues.push(
+            ValidationIssue::new(format!("{path}.color"), "text layers require a CSS color"),
+        ),
+        "solid" if layer.fill.as_deref().is_none_or(str::is_empty) => issues.push(
+            ValidationIssue::new(format!("{path}.fill"), "solid layers require a CSS color"),
+        ),
+        _ => {}
+    }
     if let Some(color_value) = &layer.color {
         color(issues, &format!("{path}.color"), color_value);
     }
     if let Some(fill) = &layer.fill {
         color(issues, &format!("{path}.fill"), fill);
     }
-}
-fn valid_pin(value: &str) -> bool {
-    if value == "none" {
-        return true;
+    if let Some(crop) = &layer.crop {
+        for (name, value) in [
+            ("x", crop.x),
+            ("y", crop.y),
+            ("width", crop.width),
+            ("height", crop.height),
+        ] {
+            geometry(issues, &format!("{path}.crop.{name}"), value);
+        }
+        if crop.width < 0.0 || crop.height < 0.0 {
+            issues.push(ValidationIssue::new(
+                format!("{path}.crop"),
+                "crop width and height must be non-negative",
+            ));
+        }
     }
-    let Some((kind, rest)) = value.split_once(':') else {
-        return false;
+}
+
+fn reference(
+    issues: &mut Vec<ValidationIssue>,
+    field: impl Into<String>,
+    message: impl Into<String>,
+    values: &HashSet<String>,
+) {
+    let mut valid: Vec<_> = values.iter().cloned().collect();
+    valid.sort();
+    issues.push(ValidationIssue {
+        field: field.into(),
+        message: message.into(),
+        valid,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_pin(
+    issues: &mut Vec<ValidationIssue>,
+    field: &str,
+    pin: &Pin,
+    project: &Project,
+    scene_ids: &HashSet<String>,
+    shot_ids: &HashSet<String>,
+    take_ids: &HashSet<String>,
+    panel_ids: &HashSet<String>,
+    layer_ids: &HashSet<String>,
+    _cut_ids: &HashSet<String>,
+    clip_ids: &HashSet<String>,
+) {
+    let mut valid_for = |values: &HashSet<String>| {
+        reference(issues, field, "pin does not resolve", values);
     };
-    let expected = match kind {
-        "scene" | "shot" => 1,
-        "take" => 2,
-        "panel" => 3,
-        "layer" => 4,
-        "clip" => 2,
-        _ => return false,
-    };
-    rest.split('/').count() == expected && rest.split('/').all(is_valid_id)
+    match pin {
+        Pin::None => {}
+        Pin::Scene(scene) if !scene_ids.contains(scene) => valid_for(scene_ids),
+        Pin::Shot(shot) if !shot_ids.contains(shot) => valid_for(shot_ids),
+        Pin::Take { shot, take } => {
+            if let Some(shot) = project
+                .scenes
+                .iter()
+                .flat_map(|scene| &scene.shots)
+                .find(|candidate| candidate.id == *shot)
+            {
+                if !shot.takes.iter().any(|candidate| candidate.id == *take) {
+                    valid_for(take_ids);
+                }
+            } else {
+                valid_for(shot_ids);
+            }
+        }
+        Pin::Panel { shot, take, panel } => {
+            let valid = project
+                .scenes
+                .iter()
+                .flat_map(|scene| &scene.shots)
+                .find(|candidate| candidate.id == *shot)
+                .and_then(|shot| shot.takes.iter().find(|candidate| candidate.id == *take))
+                .is_some_and(|take| take.panels.iter().any(|candidate| candidate.id == *panel));
+            if !valid {
+                valid_for(panel_ids);
+            }
+        }
+        Pin::Layer {
+            shot,
+            take,
+            panel,
+            layer,
+        } => {
+            let valid = project
+                .scenes
+                .iter()
+                .flat_map(|scene| &scene.shots)
+                .find(|candidate| candidate.id == *shot)
+                .and_then(|shot| shot.takes.iter().find(|candidate| candidate.id == *take))
+                .and_then(|take| take.panels.iter().find(|candidate| candidate.id == *panel))
+                .is_some_and(|panel| panel.layers.iter().any(|candidate| candidate.id == *layer));
+            if !valid {
+                valid_for(layer_ids);
+            }
+        }
+        Pin::Clip { cut, clip } => {
+            let valid = project
+                .cuts
+                .iter()
+                .find(|candidate| candidate.id == *cut)
+                .is_some_and(|cut| cut.clips.iter().any(|candidate| candidate.id == *clip));
+            if !valid {
+                valid_for(clip_ids);
+            }
+        }
+        _ => {}
+    }
 }

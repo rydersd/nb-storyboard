@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use serde_json::ser::Formatter;
 use serde_json::{Map, Value};
 
 pub type ExtraFields = Map<String, Value>;
@@ -18,6 +21,7 @@ fn is_zero(value: &u64) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Project {
     pub schema: String,
     pub title: String,
@@ -40,69 +44,152 @@ impl Project {
     /// Produces the canonical project document: indented JSON while keeping compact numeric
     /// arrays (notably stroke points) readable on one line.
     pub fn to_pretty_json(&self) -> serde_json::Result<String> {
-        serde_json::to_string_pretty(self).map(|json| compact_numeric_arrays(&json))
+        let mut bytes = Vec::new();
+        let formatter = ProjectFormatter::default();
+        let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
+        self.serialize(&mut serializer)?;
+        Ok(String::from_utf8(bytes).expect("JSON formatter only writes UTF-8"))
     }
 }
 
-fn compact_numeric_arrays(json: &str) -> String {
-    let bytes = json.as_bytes();
-    let mut result = String::with_capacity(json.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'['
-            && let Some(end) = matching_bracket(bytes, index)
-        {
-            let candidate = &json[index..=end];
-            let compact: String = candidate.split_whitespace().collect();
-            if compact.len() <= 80
-                && compact.bytes().any(|byte| byte.is_ascii_digit())
-                && compact.bytes().all(|byte| {
-                    byte.is_ascii_digit()
-                        || matches!(byte, b'[' | b']' | b',' | b'.' | b'+' | b'-' | b'e' | b'E')
-                })
-            {
-                result.push_str(&compact);
-                index = end + 1;
-                continue;
-            }
-        }
-        result.push(bytes[index] as char);
-        index += 1;
-    }
-    result
+#[derive(Default)]
+struct ProjectFormatter {
+    indent: usize,
+    containers: Vec<Container>,
+    collecting_key: bool,
+    key: String,
+    compact_next_array: bool,
 }
 
-fn matching_bracket(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (index, byte) in bytes.iter().copied().enumerate().skip(start) {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
+#[derive(Clone, Copy)]
+enum Container {
+    Object { has_values: bool },
+    Array { compact: bool, has_values: bool },
+}
+
+impl ProjectFormatter {
+    fn write_indent<W: ?Sized + Write>(&self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(b"\n")?;
+        for _ in 0..self.indent {
+            writer.write_all(b"  ")?;
         }
-        match byte {
-            b'"' => in_string = true,
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
+        Ok(())
     }
-    None
+
+    fn array_is_compact(&self) -> bool {
+        matches!(
+            self.containers.last(),
+            Some(Container::Array { compact: true, .. })
+        )
+    }
+}
+
+impl Formatter for ProjectFormatter {
+    fn begin_array<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        let compact = std::mem::take(&mut self.compact_next_array) || self.array_is_compact();
+        self.containers.push(Container::Array {
+            compact,
+            has_values: false,
+        });
+        if !compact {
+            self.indent += 1;
+        }
+        writer.write_all(b"[")
+    }
+
+    fn end_array<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        let Some(Container::Array {
+            compact,
+            has_values,
+        }) = self.containers.pop()
+        else {
+            unreachable!("serde closes an opened array");
+        };
+        if !compact {
+            self.indent -= 1;
+            if has_values {
+                self.write_indent(writer)?;
+            }
+        }
+        writer.write_all(b"]")
+    }
+
+    fn begin_array_value<W: ?Sized + Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        if let Some(Container::Array { has_values, .. }) = self.containers.last_mut() {
+            *has_values = true;
+        }
+        if !first {
+            writer.write_all(b",")?;
+        }
+        if !self.array_is_compact() {
+            self.write_indent(writer)?;
+        }
+        Ok(())
+    }
+
+    fn begin_object<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.containers
+            .push(Container::Object { has_values: false });
+        self.indent += 1;
+        writer.write_all(b"{")
+    }
+
+    fn end_object<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        let Some(Container::Object { has_values }) = self.containers.pop() else {
+            unreachable!("serde closes an opened object");
+        };
+        self.indent -= 1;
+        if has_values {
+            self.write_indent(writer)?;
+        }
+        writer.write_all(b"}")
+    }
+
+    fn begin_object_key<W: ?Sized + Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        if let Some(Container::Object { has_values }) = self.containers.last_mut() {
+            *has_values = true;
+        }
+        if !first {
+            writer.write_all(b",")?;
+        }
+        self.write_indent(writer)?;
+        self.collecting_key = true;
+        self.key.clear();
+        Ok(())
+    }
+
+    fn end_object_key<W: ?Sized + Write>(&mut self, _writer: &mut W) -> io::Result<()> {
+        self.collecting_key = false;
+        self.compact_next_array = self.key.contains("points");
+        Ok(())
+    }
+
+    fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(b": ")
+    }
+
+    fn write_string_fragment<W: ?Sized + Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        if self.collecting_key {
+            self.key.push_str(fragment);
+        }
+        writer.write_all(fragment.as_bytes())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Format {
     pub width: u32,
     pub height: u32,
@@ -111,6 +198,7 @@ pub struct Format {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Scene {
     pub id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -122,6 +210,7 @@ pub struct Scene {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Shot {
     pub id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -158,6 +247,7 @@ fn is_draft(value: &String) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Take {
     pub id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -171,6 +261,7 @@ pub struct Take {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Panel {
     pub id: String,
     pub time: f64,
@@ -180,7 +271,7 @@ pub struct Panel {
     pub direction: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub background: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<Layer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strokes: Vec<Stroke>,
@@ -189,6 +280,7 @@ pub struct Panel {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Layer {
     pub id: String,
     #[serde(rename = "type")]
@@ -230,6 +322,7 @@ fn one() -> f64 {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Crop {
     pub x: f64,
     pub y: f64,
@@ -240,6 +333,7 @@ pub struct Crop {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Stroke {
     pub color: String,
     pub width: f64,
@@ -249,6 +343,7 @@ pub struct Stroke {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Cut {
     pub id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -260,6 +355,7 @@ pub struct Cut {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Clip {
     pub id: String,
     pub source: ClipSource,
@@ -273,31 +369,78 @@ pub struct Clip {
     pub extra: ExtraFields,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ClipSource {
-    #[serde(rename = "shot")]
     Shot(ShotSource),
-    #[serde(rename = "cut")]
     Cut(CutSource),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ShotSource {
     pub shot: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take: Option<String>,
     #[serde(flatten, default)]
     pub extra: ExtraFields,
+    #[serde(skip)]
+    pub source_extra: ExtraFields,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CutSource {
     pub cut: String,
     #[serde(flatten, default)]
     pub extra: ExtraFields,
+    #[serde(skip)]
+    pub source_extra: ExtraFields,
+}
+
+impl Serialize for ClipSource {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Shot(source) => {
+                let mut map = serializer.serialize_map(Some(1 + source.source_extra.len()))?;
+                map.serialize_entry("shot", source)?;
+                for (key, value) in &source.source_extra {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+            Self::Cut(source) => {
+                let mut map = serializer.serialize_map(Some(1 + source.source_extra.len()))?;
+                map.serialize_entry("cut", source)?;
+                for (key, value) in &source.source_extra {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ClipSource {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = ExtraFields::deserialize(deserializer)?;
+        if let Some(value) = map.remove("shot") {
+            let mut source =
+                serde_json::from_value::<ShotSource>(value).map_err(D::Error::custom)?;
+            source.source_extra = map;
+            Ok(Self::Shot(source))
+        } else if let Some(value) = map.remove("cut") {
+            let mut source =
+                serde_json::from_value::<CutSource>(value).map_err(D::Error::custom)?;
+            source.source_extra = map;
+            Ok(Self::Cut(source))
+        } else {
+            Err(D::Error::custom("clip source must contain shot or cut"))
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Sticky {
     pub id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -319,25 +462,199 @@ fn default_sticky_kind() -> String {
     "note".into()
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Author {
     Human,
-    Agent { agent: AgentAuthor },
+    Agent {
+        agent: AgentAuthor,
+        extra: ExtraFields,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentAuthor {
     pub name: String,
     #[serde(flatten, default)]
     pub extra: ExtraFields,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Pin(pub String);
+impl Serialize for Author {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Human => serializer.serialize_str("human"),
+            Self::Agent { agent, extra } => {
+                let mut map = serializer.serialize_map(Some(1 + extra.len()))?;
+                map.serialize_entry("agent", agent)?;
+                for (key, value) in extra {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Author {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if value == Value::String("human".into()) {
+            return Ok(Self::Human);
+        }
+        let mut map = ExtraFields::deserialize(value).map_err(D::Error::custom)?;
+        let agent = map
+            .remove("agent")
+            .ok_or_else(|| D::Error::custom("author must be human or an agent object"))?;
+        let agent = serde_json::from_value(agent).map_err(D::Error::custom)?;
+        Ok(Self::Agent { agent, extra: map })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pin {
+    None,
+    Scene(String),
+    Shot(String),
+    Take {
+        shot: String,
+        take: String,
+    },
+    Panel {
+        shot: String,
+        take: String,
+        panel: String,
+    },
+    Layer {
+        shot: String,
+        take: String,
+        panel: String,
+        layer: String,
+    },
+    Clip {
+        cut: String,
+        clip: String,
+    },
+}
+
+impl Pin {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        if value == "none" {
+            return Ok(Self::None);
+        }
+        let (kind, ids) = value
+            .split_once(':')
+            .ok_or_else(|| "pin must be none or a typed reference".to_owned())?;
+        let ids: Vec<_> = ids.split('/').map(str::to_owned).collect();
+        match (kind, ids.as_slice()) {
+            ("scene", [scene]) => Ok(Self::Scene(scene.clone())),
+            ("shot", [shot]) => Ok(Self::Shot(shot.clone())),
+            ("take", [shot, take]) => Ok(Self::Take {
+                shot: shot.clone(),
+                take: take.clone(),
+            }),
+            ("panel", [shot, take, panel]) => Ok(Self::Panel {
+                shot: shot.clone(),
+                take: take.clone(),
+                panel: panel.clone(),
+            }),
+            ("layer", [shot, take, panel, layer]) => Ok(Self::Layer {
+                shot: shot.clone(),
+                take: take.clone(),
+                panel: panel.clone(),
+                layer: layer.clone(),
+            }),
+            ("clip", [cut, clip]) => Ok(Self::Clip {
+                cut: cut.clone(),
+                clip: clip.clone(),
+            }),
+            _ => Err("invalid pin text form".to_owned()),
+        }
+    }
+
+    pub fn as_text(&self) -> String {
+        match self {
+            Self::None => "none".to_owned(),
+            Self::Scene(scene) => format!("scene:{scene}"),
+            Self::Shot(shot) => format!("shot:{shot}"),
+            Self::Take { shot, take } => format!("take:{shot}/{take}"),
+            Self::Panel { shot, take, panel } => format!("panel:{shot}/{take}/{panel}"),
+            Self::Layer {
+                shot,
+                take,
+                panel,
+                layer,
+            } => format!("layer:{shot}/{take}/{panel}/{layer}"),
+            Self::Clip { cut, clip } => format!("clip:{cut}/{clip}"),
+        }
+    }
+}
+
+impl Serialize for Pin {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.as_text())
+    }
+}
+
+impl<'de> Deserialize<'de> for Pin {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(D::Error::custom)
+    }
+}
+
+#[cfg(feature = "schema")]
+fn wire_schema(value: Value) -> schemars::Schema {
+    serde_json::from_value(value).expect("hand-written wire schema is valid")
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for ClipSource {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ClipSource".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        wire_schema(serde_json::json!({
+            "oneOf": [
+                {"type": "object", "required": ["shot"], "properties": {"shot": {"type": "object", "required": ["shot"], "properties": {"shot": {"type": "string"}, "take": {"type": "string"}}}}},
+                {"type": "object", "required": ["cut"], "properties": {"cut": {"type": "object", "required": ["cut"], "properties": {"cut": {"type": "string"}}}}}
+            ]
+        }))
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for Author {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Author".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        wire_schema(serde_json::json!({
+            "oneOf": [
+                {"type": "string", "const": "human"},
+                {"type": "object", "required": ["agent"], "properties": {"agent": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}}}
+            ]
+        }))
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for Pin {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Pin".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        wire_schema(serde_json::json!({
+            "type": "string",
+            "pattern": "^(none|scene:[A-Za-z0-9_.-]+|shot:[A-Za-z0-9_.-]+|take:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|panel:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|layer:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|clip:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$"
+        }))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Layout {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub positions: BTreeMap<String, Position>,
@@ -346,6 +663,7 @@ pub struct Layout {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Position {
     pub x: f64,
     pub y: f64,
