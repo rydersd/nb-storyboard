@@ -171,6 +171,66 @@ fn model_strings_round_trip_byte_identically_across_repeated_saves() {
 }
 
 #[test]
+fn model_keeps_unknown_field_order_in_tagged_objects_across_saves() {
+    let unknowns = r#""u1": 1, "u2": 2, "u3": 3, "u4": 4"#;
+    let input = SMALL
+        .replacen(
+            r#""shot": {
+              "shot": "shot-1"
+            }"#,
+            &format!(
+                r#""shot": {{"shot": "shot-1", {unknowns}}}, {unknowns}"#
+            ),
+            1,
+        )
+        .replacen(
+            r#""cut": {
+              "cut": "cut-alt"
+            }"#,
+            &format!(r#""cut": {{"cut": "cut-alt", {unknowns}}}, {unknowns}"#),
+            1,
+        )
+        .replacen(
+            r#""author": "human""#,
+            &format!(r#""author": {{"agent": {{"name": "agent", {unknowns}}}, {unknowns}}}"#),
+            1,
+        );
+
+    let first = serde_json::from_str::<Project>(&input)
+        .unwrap()
+        .to_pretty_json()
+        .unwrap();
+    let second = serde_json::from_str::<Project>(&first)
+        .unwrap()
+        .to_pretty_json()
+        .unwrap();
+    let third = serde_json::from_str::<Project>(&second)
+        .unwrap()
+        .to_pretty_json()
+        .unwrap();
+    assert_eq!(first, second, "the file must settle after the first save");
+    assert_eq!(second, third, "later saves must remain byte-identical");
+
+    let value: serde_json::Value = serde_json::from_str(&third).unwrap();
+    for pointer in [
+        "/cuts/0/clips/0/source",
+        "/cuts/0/clips/0/source/shot",
+        "/cuts/0/clips/1/source",
+        "/cuts/0/clips/1/source/cut",
+        "/stickies/0/author",
+        "/stickies/0/author/agent",
+    ] {
+        let object = value.pointer(pointer).unwrap().as_object().unwrap();
+        let unknown_keys: Vec<_> = object
+            .keys()
+            .filter(|key| key.starts_with('u'))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(unknown_keys, ["u1", "u2", "u3", "u4"], "{pointer}");
+    }
+}
+
+#[test]
 fn model_preserves_unknown_fields_in_order_with_exact_values() {
     let input = SMALL.replacen(
         "\"height\": 900\n  },",
@@ -498,6 +558,25 @@ fn only_stroke_points_are_compacted() {
     assert!(
         written.contains("\"points_hint\": [\n"),
         "only a stroke's points field may be compact: {written}"
+    );
+}
+
+#[test]
+fn point_compaction_applies_only_to_a_real_strokes_points() {
+    let mut project = fixture();
+    project.scenes[0].shots[0]
+        .extra
+        .insert("points".into(), serde_json::json!([1, 2]));
+    project.scenes[0].shots[0].takes[0].panels[0].strokes[0]
+        .extra
+        .insert("future".into(), serde_json::json!({"points": [3, 4]}));
+
+    let written = project.to_pretty_json().unwrap();
+    assert!(written.contains("\"points\": [[1.0,2.0],[3.0,4.0]]"));
+    assert!(written.contains("\"points\": [\n            1,"), "{written}");
+    assert!(
+        written.contains("\"future\": {\n                        \"points\": [\n"),
+        "{written}"
     );
 }
 
