@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
+use storyboard_core::ops::{RestoreAction, RestoreParent, RestoreTarget};
 use storyboard_core::{
     Author, ClipSource, Op, Pin, Position, Project, RefTarget, Scene, ShotSource, apply,
     footprint::{disjoint, overlaps},
@@ -1029,6 +1030,54 @@ fn op_move_shot_keeps_identity() {
 }
 
 #[test]
+fn move_shot_between_scenes_inverse_is_one_move_by_id() {
+    let mut project = fixture();
+    let applied = apply(
+        &mut project,
+        &Op::MoveShotBetweenScenes {
+            shot: "shot-2".into(),
+            scene: "scene-2".into(),
+            index: 1,
+        },
+    )
+    .unwrap();
+    let [Op::RestoreChanges { changes }] = applied.inverse.as_slice() else {
+        panic!("move-shot inverse must be one internal restore op");
+    };
+    assert_eq!(
+        changes.len(),
+        1,
+        "a move must not invert as delete plus insert"
+    );
+    assert!(matches!(
+        &changes[0].action,
+        RestoreAction::Move {
+            target: RestoreTarget::Shot { shot },
+            parent: RestoreParent::Shots { scene },
+            index: 1,
+        } if shot == "shot-2" && scene == "scene-1"
+    ));
+}
+
+#[test]
+fn remove_ref_unknown_names_valid_refs() {
+    let mut project = fixture();
+    setup_refs(&mut project);
+    let error = apply(
+        &mut project,
+        &Op::RemoveRef {
+            target: RefTarget::Shot {
+                shot: "shot-1".into(),
+            },
+            reference: "refs/missing.png".into(),
+        },
+    )
+    .expect_err("an unknown ref must be rejected");
+    assert_eq!(error.field, "reference");
+    assert_eq!(error.valid, ["refs/first.png", "refs/second.png"]);
+}
+
+#[test]
 fn move_node_uses_typed_layout_keys_and_preserves_unknown_fields() {
     let mut project = fixture();
     project
@@ -1075,21 +1124,610 @@ fn pair_fixture() -> Project {
     setup_extra_layer(&mut project);
     setup_extra_sticky(&mut project);
     setup_refs(&mut project);
-    assert!(validate(&project).is_empty());
+
+    let mut removable_shot = project.scenes[0]
+        .shots
+        .iter()
+        .find(|shot| shot.id == "shot-1")
+        .unwrap()
+        .clone();
+    removable_shot.id = "shot-removable".into();
+    removable_shot.selected_take = "take-removable-1".into();
+    removable_shot.refs = vec!["refs/removable-a.png".into(), "refs/removable-b.png".into()];
+    removable_shot.takes[0].id = "take-removable-1".into();
+    removable_shot.takes[0].refs = vec!["refs/removable-take.png".into()];
+    removable_shot.takes[0].panels[0].id = "panel-removable-1".into();
+    removable_shot.takes[0].panels[0].layers[0].id = "layer-removable-1".into();
+    removable_shot.takes[0].panels[0].layers[1].id = "layer-removable-2".into();
+    removable_shot.takes[0].panels[1].id = "panel-removable-1b".into();
+    removable_shot.takes[0].panels[1].time = 1.0;
+    removable_shot.takes[0].panels[1].layers.clear();
+    removable_shot.takes[1].id = "take-removable-2".into();
+    removable_shot.takes[1].panels[0].id = "panel-removable-2".into();
+
+    let mut removable_only_shot = project.scenes[0]
+        .shots
+        .iter()
+        .find(|shot| shot.id == "shot-2")
+        .unwrap()
+        .clone();
+    removable_only_shot.id = "shot-remove-only".into();
+    removable_only_shot.selected_take = "take-remove-only".into();
+    removable_only_shot.takes[0].id = "take-remove-only".into();
+    removable_only_shot.takes[0].panels[0].id = "panel-remove-only".into();
+    project.scenes.push(Scene {
+        id: "scene-removable".into(),
+        title: "Removable".into(),
+        shots: vec![removable_shot, removable_only_shot],
+        extra: Map::new(),
+    });
+
+    let sticky_template = project.stickies[0].clone();
+    for (id, pin) in [
+        ("sticky-remove", Pin::None),
+        ("sticky-resolve", Pin::None),
+        ("sticky-pin-scene", Pin::Scene("scene-removable".into())),
+        ("sticky-pin-shot", Pin::Shot("shot-removable".into())),
+        (
+            "sticky-pin-take",
+            Pin::Take {
+                shot: "shot-removable".into(),
+                take: "take-removable-1".into(),
+            },
+        ),
+        (
+            "sticky-pin-panel",
+            Pin::Panel {
+                shot: "shot-removable".into(),
+                take: "take-removable-1".into(),
+                panel: "panel-removable-1".into(),
+            },
+        ),
+        (
+            "sticky-pin-layer",
+            Pin::Layer {
+                shot: "shot-removable".into(),
+                take: "take-removable-1".into(),
+                panel: "panel-removable-1".into(),
+                layer: "layer-removable-1".into(),
+            },
+        ),
+    ] {
+        let mut sticky = sticky_template.clone();
+        sticky.id = id.into();
+        sticky.text = id.into();
+        sticky.pin = pin;
+        sticky.reply_to = None;
+        sticky.resolved = false;
+        project.stickies.push(sticky);
+    }
+
+    let mut removable_cut = project.cuts[1].clone();
+    removable_cut.id = "cut-removable".into();
+    removable_cut.name = "Removable".into();
+    removable_cut.clips.clear();
+    project.cuts.push(removable_cut);
+    for node in [
+        "shot:shot-removable",
+        "sticky:sticky-extra",
+        "cut:cut-removable",
+    ] {
+        project.layout.positions.insert(
+            node.into(),
+            Position {
+                x: 12.0,
+                y: 34.0,
+                extra: Map::new(),
+            },
+        );
+    }
+    let issues = validate(&project);
+    assert!(issues.is_empty(), "extended pair fixture: {issues:#?}");
     project
 }
 
 fn pair_ops() -> Vec<(&'static str, Op)> {
-    cases()
+    let mut operations: Vec<_> = cases()
         .into_iter()
         .map(|case| (case.name, case.op))
-        .collect()
+        .collect();
+    operations.extend([
+        (
+            "batch_secondary",
+            Op::Batch {
+                ops: vec![
+                    Op::UpdateScene {
+                        scene: "scene-2".into(),
+                        patch: patch([("title", json!("Exit revised"))]),
+                    },
+                    Op::UpdateShot {
+                        shot: "shot-3".into(),
+                        patch: patch([("notes", json!("Batch note"))]),
+                    },
+                ],
+            },
+        ),
+        (
+            "add_scene_secondary",
+            Op::AddScene {
+                id: Some("scene-matrix".into()),
+                title: "Matrix".into(),
+                index: Some(2),
+            },
+        ),
+        (
+            "remove_scene_with_shots",
+            Op::RemoveScene {
+                scene: "scene-removable".into(),
+            },
+        ),
+        (
+            "move_scene_secondary",
+            Op::MoveScene {
+                scene: "scene-1".into(),
+                index: 2,
+            },
+        ),
+        (
+            "update_scene_secondary",
+            Op::UpdateScene {
+                scene: "scene-2".into(),
+                patch: patch([("title", json!("Changed again"))]),
+            },
+        ),
+        (
+            "add_shot_secondary",
+            Op::AddShot {
+                scene: "scene-2".into(),
+                id: Some("shot-matrix".into()),
+                title: "Matrix".into(),
+                index: Some(1),
+            },
+        ),
+        (
+            "remove_shot_secondary",
+            Op::RemoveShot {
+                shot: "shot-remove-only".into(),
+            },
+        ),
+        (
+            "move_shot_secondary",
+            Op::MoveShot {
+                shot: "shot-1".into(),
+                index: 2,
+            },
+        ),
+        (
+            "update_shot_title",
+            Op::UpdateShot {
+                shot: "shot-1".into(),
+                patch: patch([("title", json!("Door revised"))]),
+            },
+        ),
+        (
+            "update_shot_duration",
+            Op::UpdateShot {
+                shot: "shot-1".into(),
+                patch: patch([("duration", json!(3.0))]),
+            },
+        ),
+        (
+            "add_take_secondary",
+            Op::AddTake {
+                shot: "shot-1".into(),
+                id: Some("take-matrix".into()),
+                name: "Matrix".into(),
+                index: Some(1),
+            },
+        ),
+        (
+            "remove_take_secondary",
+            Op::RemoveTake {
+                shot: "shot-1".into(),
+                take: "take-2".into(),
+            },
+        ),
+        (
+            "move_take_secondary",
+            Op::MoveTake {
+                shot: "shot-1".into(),
+                take: "take-1".into(),
+                index: 1,
+            },
+        ),
+        (
+            "update_take_secondary",
+            Op::UpdateTake {
+                shot: "shot-1".into(),
+                take: "take-2".into(),
+                patch: patch([("name", json!("Close revised"))]),
+            },
+        ),
+        (
+            "select_take_secondary",
+            Op::SelectTake {
+                shot: "shot-removable".into(),
+                take: "take-removable-2".into(),
+            },
+        ),
+        (
+            "duplicate_take_secondary",
+            Op::DuplicateTake {
+                shot: "shot-1".into(),
+                take: "take-2".into(),
+                id: Some("take-matrix-copy".into()),
+                index: Some(1),
+            },
+        ),
+        (
+            "add_panel_secondary",
+            Op::AddPanel {
+                shot: "shot-1".into(),
+                take: "take-2".into(),
+                id: Some("panel-matrix".into()),
+                time: Some(1.0),
+                index: Some(0),
+            },
+        ),
+        (
+            "remove_panel_secondary",
+            Op::RemovePanel {
+                shot: "shot-removable".into(),
+                take: "take-removable-1".into(),
+                panel: "panel-removable-1".into(),
+            },
+        ),
+        (
+            "move_panel_secondary",
+            Op::MovePanel {
+                shot: "shot-removable".into(),
+                take: "take-removable-1".into(),
+                panel: "panel-removable-1b".into(),
+                index: 0,
+            },
+        ),
+        (
+            "update_panel_time",
+            Op::UpdatePanel {
+                shot: "shot-1".into(),
+                take: "take-1".into(),
+                panel: "panel-1".into(),
+                patch: patch([("time", json!(0.5))]),
+            },
+        ),
+        (
+            "update_panel_title_secondary",
+            Op::UpdatePanel {
+                shot: "shot-1".into(),
+                take: "take-2".into(),
+                panel: "panel-2".into(),
+                patch: patch([("title", json!("Close title"))]),
+            },
+        ),
+        (
+            "add_layer_secondary",
+            Op::AddLayer {
+                shot: "shot-1".into(),
+                take: "take-2".into(),
+                panel: "panel-2".into(),
+                id: Some("layer-matrix".into()),
+                layer_type: "box".into(),
+                fields: Map::new(),
+                index: Some(0),
+            },
+        ),
+        (
+            "remove_layer_secondary",
+            Op::RemoveLayer {
+                shot: "shot-removable".into(),
+                take: "take-removable-1".into(),
+                panel: "panel-removable-1".into(),
+                layer: "layer-removable-1".into(),
+            },
+        ),
+        (
+            "move_layer_secondary",
+            Op::MoveLayer {
+                shot: "shot-removable".into(),
+                take: "take-removable-1".into(),
+                panel: "panel-removable-1".into(),
+                layer: "layer-removable-2".into(),
+                index: 0,
+            },
+        ),
+        (
+            "update_layer_secondary",
+            Op::UpdateLayer {
+                shot: "shot-1".into(),
+                take: "take-1".into(),
+                panel: "panel-1".into(),
+                layer: "layer-1".into(),
+                patch: patch([("opacity", json!(0.5))]),
+            },
+        ),
+        (
+            "add_sticky_secondary",
+            Op::AddSticky {
+                id: Some("sticky-matrix".into()),
+                text: "Matrix".into(),
+                kind: "question".into(),
+                author: Author::Human,
+                pin: Pin::Shot("shot-removable".into()),
+                created: "2026-11-07T00:00:03Z".into(),
+            },
+        ),
+        (
+            "remove_sticky_secondary",
+            Op::RemoveSticky {
+                sticky: "sticky-extra".into(),
+            },
+        ),
+        (
+            "move_sticky_secondary",
+            Op::MoveSticky {
+                sticky: "sticky-1".into(),
+                index: 2,
+            },
+        ),
+        (
+            "update_sticky_pin",
+            Op::UpdateSticky {
+                sticky: "sticky-extra".into(),
+                patch: patch([("pin", json!("shot:shot-removable"))]),
+            },
+        ),
+        (
+            "update_sticky_text",
+            Op::UpdateSticky {
+                sticky: "sticky-1".into(),
+                patch: patch([("text", json!("Check framing again"))]),
+            },
+        ),
+        (
+            "add_clip_secondary",
+            Op::AddClip {
+                cut: "cut-alt".into(),
+                id: Some("clip-matrix".into()),
+                source: shot_source("shot-1", Some("take-1")),
+                index: Some(0),
+            },
+        ),
+        (
+            "remove_clip_secondary",
+            Op::RemoveClip {
+                cut: "cut-alt".into(),
+                clip: "clip-3".into(),
+            },
+        ),
+        (
+            "reorder_clip_secondary",
+            Op::ReorderClip {
+                cut: "cut-main".into(),
+                clip: "clip-1".into(),
+                index: 1,
+            },
+        ),
+        (
+            "update_clip_trim_secondary",
+            Op::UpdateClip {
+                cut: "cut-alt".into(),
+                clip: "clip-3".into(),
+                patch: patch([("in", json!(1)), ("slot", json!(10))]),
+            },
+        ),
+        (
+            "update_clip_source_secondary",
+            Op::UpdateClip {
+                cut: "cut-alt".into(),
+                clip: "clip-3".into(),
+                patch: patch([("source", json!({"shot": {"shot": "shot-4"}}))]),
+            },
+        ),
+        (
+            "add_cut_secondary",
+            Op::AddCut {
+                id: Some("cut-matrix".into()),
+                name: "Matrix".into(),
+                index: Some(1),
+            },
+        ),
+        (
+            "remove_cut_secondary",
+            Op::RemoveCut {
+                cut: "cut-removable".into(),
+            },
+        ),
+        (
+            "set_active_cut_removable",
+            Op::SetActiveCut {
+                cut: Some("cut-removable".into()),
+            },
+        ),
+        (
+            "move_shot_between_secondary",
+            Op::MoveShotBetweenScenes {
+                shot: "shot-removable".into(),
+                scene: "scene-2".into(),
+                index: 0,
+            },
+        ),
+        (
+            "add_ref_take",
+            Op::AddRef {
+                target: RefTarget::Take {
+                    shot: "shot-1".into(),
+                    take: "take-1".into(),
+                },
+                reference: "refs/take-matrix.png".into(),
+                index: Some(0),
+            },
+        ),
+        (
+            "add_ref_shot_secondary",
+            Op::AddRef {
+                target: RefTarget::Shot {
+                    shot: "shot-2".into(),
+                },
+                reference: "refs/shot-matrix.png".into(),
+                index: Some(0),
+            },
+        ),
+        (
+            "remove_ref_secondary",
+            Op::RemoveRef {
+                target: RefTarget::Shot {
+                    shot: "shot-1".into(),
+                },
+                reference: "refs/second.png".into(),
+            },
+        ),
+        (
+            "remove_ref_take",
+            Op::RemoveRef {
+                target: RefTarget::Take {
+                    shot: "shot-removable".into(),
+                    take: "take-removable-1".into(),
+                },
+                reference: "refs/removable-take.png".into(),
+            },
+        ),
+        (
+            "resolve_sticky_secondary",
+            Op::ResolveSticky {
+                sticky: "sticky-resolve".into(),
+            },
+        ),
+        (
+            "reply_sticky_secondary",
+            Op::ReplySticky {
+                sticky: "sticky-extra".into(),
+                id: Some("sticky-matrix-reply".into()),
+                text: "Matrix reply".into(),
+                kind: "note".into(),
+                author: Author::Human,
+                created: "2026-11-07T00:00:04Z".into(),
+            },
+        ),
+        (
+            "move_node_cut",
+            Op::MoveNode {
+                node: "cut:cut-alt".into(),
+                position: Some(Position {
+                    x: 300.0,
+                    y: 400.0,
+                    extra: Map::new(),
+                }),
+            },
+        ),
+        (
+            "move_node_sticky",
+            Op::MoveNode {
+                node: "sticky:sticky-extra".into(),
+                position: Some(Position {
+                    x: 500.0,
+                    y: 600.0,
+                    extra: Map::new(),
+                }),
+            },
+        ),
+        (
+            "update_panel_time_secondary",
+            Op::UpdatePanel {
+                shot: "shot-removable".into(),
+                take: "take-removable-2".into(),
+                panel: "panel-removable-2".into(),
+                patch: patch([("time", json!(0.25))]),
+            },
+        ),
+        (
+            "duplicate_take_shared",
+            Op::DuplicateTake {
+                shot: "shot-removable".into(),
+                take: "take-removable-1".into(),
+                id: Some("take-removable-copy".into()),
+                index: Some(1),
+            },
+        ),
+        ("set_active_cut_none", Op::SetActiveCut { cut: None }),
+        (
+            "move_shot_between_third",
+            Op::MoveShotBetweenScenes {
+                shot: "shot-1".into(),
+                scene: "scene-2".into(),
+                index: 0,
+            },
+        ),
+        (
+            "update_panel_background",
+            Op::UpdatePanel {
+                shot: "shot-1".into(),
+                take: "take-1".into(),
+                panel: "panel-1".into(),
+                patch: patch([("background", json!("#334455"))]),
+            },
+        ),
+    ]);
+    operations
+}
+
+#[test]
+fn footprints_claim_known_success_dependencies() {
+    let base = pair_fixture();
+    let cases = [
+        (
+            "move shot reads its subtree",
+            Op::MoveShotBetweenScenes {
+                shot: "shot-removable".into(),
+                scene: "scene-2".into(),
+                index: 0,
+            },
+            "shot/shot-removable",
+        ),
+        (
+            "remove scene reads each shot subtree",
+            Op::RemoveScene {
+                scene: "scene-removable".into(),
+            },
+            "shot/shot-removable",
+        ),
+        (
+            "panel time reads its panel",
+            Op::UpdatePanel {
+                shot: "shot-1".into(),
+                take: "take-1".into(),
+                panel: "panel-1".into(),
+                patch: patch([("time", json!(0.5))]),
+            },
+            "shot/shot-1/take/take-1/panel/panel-1",
+        ),
+        (
+            "active cut reads the selected cut",
+            Op::SetActiveCut {
+                cut: Some("cut-removable".into()),
+            },
+            "cut/cut-removable",
+        ),
+    ];
+    for (name, op, expected) in cases {
+        let mut project = base.clone();
+        let applied = apply(&mut project, &op).unwrap();
+        assert!(
+            applied.footprints.iter().any(|path| path == expected),
+            "{name}: missing {expected} in {:?}",
+            applied.footprints
+        );
+    }
 }
 
 #[test]
 fn footprint_disjoint_pairs_commute_and_inverse_keeps_the_other_change() {
     let base = pair_fixture();
     let operations = pair_ops();
+    assert_eq!(
+        operations.len(),
+        92,
+        "the matrix must keep its review breadth"
+    );
     let mut effects = Vec::new();
     for (name, op) in &operations {
         let mut project = base.clone();
@@ -1102,9 +1740,17 @@ fn footprint_disjoint_pairs_commute_and_inverse_keeps_the_other_change() {
         effects.push(effect);
     }
 
+    let mut ordered_pairs = 0usize;
     let mut checked = 0usize;
+    let mut commute_failures = 0usize;
+    let mut inverse_failures = 0usize;
+    let mut failure_details = Vec::new();
     for left_index in 0..operations.len() {
-        for right_index in (left_index + 1)..operations.len() {
+        for right_index in 0..operations.len() {
+            if left_index == right_index {
+                continue;
+            }
+            ordered_pairs += 1;
             if !disjoint(
                 &effects[left_index].footprints,
                 &effects[right_index].footprints,
@@ -1115,44 +1761,89 @@ fn footprint_disjoint_pairs_commute_and_inverse_keeps_the_other_change() {
             let (left_name, left) = &operations[left_index];
             let (right_name, right) = &operations[right_index];
 
+            let mut right_only = base.clone();
+            apply(&mut right_only, right).unwrap_or_else(|error| {
+                panic!("standalone {right_name} failed during pair check: {error:?}")
+            });
+
             let mut left_then_right = base.clone();
-            let left_applied = apply(&mut left_then_right, left).unwrap_or_else(|error| {
-                panic!("{left_name} then {right_name}: left failed: {error:?}")
-            });
-            apply(&mut left_then_right, right).unwrap_or_else(|error| {
-                panic!("{left_name} then {right_name}: right failed: {error:?}")
-            });
+            let left_applied = apply(&mut left_then_right, left);
+            let left_then_right_error = match &left_applied {
+                Ok(_) => apply(&mut left_then_right, right).err(),
+                Err(error) => Some(error.clone()),
+            };
 
             let mut right_then_left = base.clone();
-            apply(&mut right_then_left, right).unwrap_or_else(|error| {
-                panic!("{right_name} then {left_name}: right failed: {error:?}")
-            });
-            apply(&mut right_then_left, left).unwrap_or_else(|error| {
-                panic!("{right_name} then {left_name}: left failed: {error:?}")
-            });
-            assert_eq!(
-                left_then_right, right_then_left,
-                "disjoint pair must commute: {left_name} / {right_name}"
-            );
+            let left_after_right = match apply(&mut right_then_left, right) {
+                Ok(_) => apply(&mut right_then_left, left),
+                Err(error) => Err(error),
+            };
 
-            for inverse in &left_applied.inverse {
-                apply(&mut left_then_right, inverse).unwrap_or_else(|error| {
-                    panic!("inverse {left_name} after {right_name} failed: {error:?}")
-                });
+            let commute_failed = left_then_right_error.is_some()
+                || left_after_right.is_err()
+                || left_then_right != right_then_left;
+            if commute_failed {
+                commute_failures += 1;
+                if failure_details.len() < 80 {
+                    failure_details.push(format!(
+                        "commute {left_name} / {right_name}: AB={:?}, BA={:?}",
+                        left_then_right_error,
+                        left_after_right.as_ref().err()
+                    ));
+                }
             }
-            let mut right_only = base.clone();
-            apply(&mut right_only, right).unwrap();
-            assert_eq!(
-                left_then_right, right_only,
-                "inverse of {left_name} must keep disjoint {right_name}"
-            );
+
+            let mut inverse_failed = false;
+            if let Ok(left_applied) = left_applied {
+                if left_then_right_error.is_none() {
+                    for inverse in &left_applied.inverse {
+                        if apply(&mut left_then_right, inverse).is_err() {
+                            inverse_failed = true;
+                            break;
+                        }
+                    }
+                    inverse_failed |= left_then_right != right_only;
+                } else {
+                    inverse_failed = true;
+                }
+            } else {
+                inverse_failed = true;
+            }
+            if let Ok(left_after_right) = left_after_right {
+                for inverse in &left_after_right.inverse {
+                    if apply(&mut right_then_left, inverse).is_err() {
+                        inverse_failed = true;
+                        break;
+                    }
+                }
+                inverse_failed |= right_then_left != right_only;
+            } else {
+                inverse_failed = true;
+            }
+            if inverse_failed {
+                inverse_failures += 1;
+                if failure_details.len() < 80 {
+                    failure_details.push(format!(
+                        "inverse {left_name} around {right_name} did not preserve the right op"
+                    ));
+                }
+            }
         }
     }
+    assert_eq!(ordered_pairs, 8_372);
     assert!(
-        checked >= 100,
+        checked >= 1_000,
         "only {checked} disjoint pairs were exercised"
     );
-    println!("disjoint pair matrix: {checked} pairs, 0 failures");
+    assert_eq!(
+        (commute_failures, inverse_failures),
+        (0, 0),
+        "checked {checked} disjoint ordered pairs; failures:\n{}",
+        failure_details.join("\n")
+    );
+    println!(
+        "ordered pair matrix: {ordered_pairs} total, {checked} disjoint, 0 commute failures, 0 inverse failures"
+    );
 }
 
 #[cfg(feature = "schema")]
