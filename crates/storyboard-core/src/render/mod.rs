@@ -20,6 +20,10 @@ use tiny_skia::{
 use crate::{Compiled, Layer, Panel, Project, Shot, Take, parse_color};
 
 const MAX_CANVAS_PIXELS: u64 = 64_000_000;
+// Dense paths keep every prepared vertex and segment, but rasterize through a bounded
+// intermediate so pathological self-crossing paths cannot monopolize the renderer.
+const MAX_DENSE_STROKE_RASTER_EDGE: f32 = 16.0;
+const MAX_STROKE_PATH_CHUNK_POINTS: usize = 512;
 const MIN_STROKE_PATH_POINTS: usize = 50_000;
 const STROKE_POINTS_PER_OUTPUT_EDGE_PIXEL: usize = 64;
 const FONT: &[u8] = include_bytes!("NotoSans-Variable.ttf");
@@ -506,13 +510,15 @@ fn render_one(
             );
         }
     }
-    draw_strokes(
+    draw_panel_strokes(
         &mut pixmap,
+        project,
         context.panel,
         scale,
+        image_height,
         &format!("{}.strokes", context.document_path),
         &mut warnings,
-    );
+    )?;
     if caption_height > 0 {
         draw_caption(
             &mut pixmap,
@@ -1137,15 +1143,130 @@ fn warning_box(pixmap: &mut Pixmap, rect: Rect, layer: &Layer, label: &str, scal
     );
 }
 
+fn draw_panel_strokes(
+    pixmap: &mut Pixmap,
+    project: &Project,
+    panel: &Panel,
+    output_scale: f32,
+    image_height: u32,
+    field_prefix: &str,
+    warnings: &mut Vec<Warning>,
+) -> Result<(), RenderError> {
+    let dense = panel
+        .strokes
+        .iter()
+        .map(|stroke| stroke.points.len())
+        .sum::<usize>()
+        >= MIN_STROKE_PATH_POINTS;
+    let format_width = project.format.width.max(1);
+    let format_height = project.format.height.max(1);
+    let dense_raster_scale = (MAX_DENSE_STROKE_RASTER_EDGE / format_width as f32)
+        .min(MAX_DENSE_STROKE_RASTER_EDGE / format_height as f32)
+        .min(output_scale);
+    if dense && dense_raster_scale < output_scale {
+        let raster_width = (format_width as f32 * dense_raster_scale).ceil().max(1.0) as u32 + 2;
+        let raster_height = (format_height as f32 * dense_raster_scale).ceil().max(1.0) as u32 + 2;
+        let mut strokes =
+            Pixmap::new(raster_width, raster_height).ok_or_else(RenderError::canvas)?;
+        draw_strokes(
+            &mut strokes,
+            panel,
+            StrokeRenderPlan {
+                draw_scale: dense_raster_scale,
+                simplify_scale: output_scale,
+                draw_offset: 1.0,
+                budget_size: (pixmap.width(), image_height),
+                minimum_width: 0.01,
+            },
+            field_prefix,
+            warnings,
+        );
+        composite_nearest_stroke_raster(
+            pixmap,
+            &strokes,
+            output_scale / dense_raster_scale,
+            image_height,
+        );
+    } else {
+        draw_strokes(
+            pixmap,
+            panel,
+            StrokeRenderPlan {
+                draw_scale: output_scale,
+                simplify_scale: output_scale,
+                draw_offset: 0.0,
+                budget_size: (pixmap.width(), image_height),
+                minimum_width: 0.5,
+            },
+            field_prefix,
+            warnings,
+        );
+    }
+    Ok(())
+}
+
+fn composite_nearest_stroke_raster(
+    target: &mut Pixmap,
+    source: &Pixmap,
+    scale: f32,
+    target_height: u32,
+) {
+    // Both loops advance across finite raster dimensions; neither revisits a source pixel.
+    for source_y in 0..source.height() {
+        for source_x in 0..source.width() {
+            let offset = ((source_y * source.width() + source_x) * 4) as usize;
+            let pixel = &source.data()[offset..offset + 4];
+            let alpha = u32::from(pixel[3]);
+            if alpha == 0 {
+                continue;
+            }
+            let unpremultiply =
+                |channel: u8| ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            let left = (source_x as f32 - 1.0) * scale;
+            let top = (source_y as f32 - 1.0) * scale;
+            let right = source_x as f32 * scale;
+            let bottom = source_y as f32 * scale;
+            let Some(rect) = Rect::from_ltrb(
+                left.max(0.0),
+                top.max(0.0),
+                right.min(target.width() as f32),
+                bottom.min(target_height as f32),
+            ) else {
+                continue;
+            };
+            fill_rect(
+                target,
+                rect,
+                Color::from_rgba8(
+                    unpremultiply(pixel[0]),
+                    unpremultiply(pixel[1]),
+                    unpremultiply(pixel[2]),
+                    pixel[3],
+                ),
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StrokeRenderPlan {
+    draw_scale: f32,
+    simplify_scale: f32,
+    draw_offset: f32,
+    budget_size: (u32, u32),
+    minimum_width: f32,
+}
+
 fn draw_strokes(
     pixmap: &mut Pixmap,
     panel: &Panel,
-    scale: f32,
+    plan: StrokeRenderPlan,
     field_prefix: &str,
     warnings: &mut Vec<Warning>,
 ) {
-    let mut remaining_points = stroke_point_budget(pixmap.width(), pixmap.height());
-    let mut remaining_raster_work = stroke_point_budget(pixmap.width(), pixmap.height());
+    let mut remaining_points = stroke_point_budget(plan.budget_size.0, plan.budget_size.1);
+    // This iterator consumes exactly one input stroke per iteration, so preparation terminates
+    // after at most `panel.strokes.len()` iterations.
     for (index, stroke) in panel.strokes.iter().enumerate() {
         if stroke.points.len() < 2 {
             warnings.push(Warning {
@@ -1155,43 +1276,31 @@ fn draw_strokes(
             continue;
         }
         let field = format!("{field_prefix}[{index}]");
-        let simplified = simplify_stroke_points(&stroke.points, scale);
-        let (points, capped) = cap_stroke_points(simplified, remaining_points);
-        if capped {
+        let points = simplify_stroke_points(
+            &stroke.points,
+            plan.simplify_scale,
+            plan.draw_scale,
+            plan.draw_offset,
+        );
+        if points.len() > remaining_points {
+            let dropped = panel.strokes.len() - index;
+            let noun = if dropped == 1 { "stroke" } else { "strokes" };
             warnings.push(Warning {
-                field: field.clone(),
-                message: "stroke points were simplified to bound render work".into(),
+                field: field_prefix.into(),
+                message: format!(
+                    "{dropped} trailing {noun} dropped to stay within the panel-wide point limit"
+                ),
             });
+            break;
         }
-        remaining_points = remaining_points.saturating_sub(points.len());
-        let (points, raster_work_limited) = limit_stroke_raster_work(points, remaining_raster_work);
-        if raster_work_limited {
-            warnings.push(Warning {
-                field: field.clone(),
-                message: "stroke path was simplified to bound raster work".into(),
-            });
-        }
-        remaining_raster_work = remaining_raster_work.saturating_sub(stroke_raster_work(&points));
+        remaining_points -= points.len();
         if points.len() < 2 {
             warnings.push(Warning {
                 field,
-                message: "stroke has no remaining render budget".into(),
+                message: "stroke has fewer than two points after half-pixel simplification".into(),
             });
             continue;
         }
-        let mut builder = PathBuilder::new();
-        let first = points[0];
-        builder.move_to(first[0], first[1]);
-        for point in &points[1..] {
-            builder.line_to(point[0], point[1]);
-        }
-        let Some(path) = builder.finish() else {
-            warnings.push(Warning {
-                field,
-                message: "unsupported stroke points".into(),
-            });
-            continue;
-        };
         let mut paint = Paint::default();
         paint.set_color(color_or_default(
             &stroke.color,
@@ -1200,7 +1309,7 @@ fn draw_strokes(
             Color::from_rgba8(0, 0, 0, 255),
         ));
         let style = SkiaStroke {
-            width: (stroke.width as f32 * scale).max(0.5),
+            width: (stroke.width as f32 * plan.draw_scale).max(plan.minimum_width),
             ..SkiaStroke::default()
         };
         if !style.width.is_finite() {
@@ -1210,8 +1319,43 @@ fn draw_strokes(
             });
             continue;
         }
-        pixmap.stroke_path(&path, &paint, &style, Transform::identity(), None);
+        if !raster_stroke_points(pixmap, &points, &paint, &style) {
+            warnings.push(Warning {
+                field,
+                message: "unsupported stroke points".into(),
+            });
+        }
     }
+}
+
+fn raster_stroke_points(
+    pixmap: &mut Pixmap,
+    points: &[[f32; 2]],
+    paint: &Paint,
+    style: &SkiaStroke,
+) -> bool {
+    let mut start = 0;
+    // Every non-final iteration advances `start` by at least 510 while retaining one shared
+    // boundary point, so a finite point slice produces finitely many raster chunks.
+    while start + 1 < points.len() {
+        let end = (start + MAX_STROKE_PATH_CHUNK_POINTS).min(points.len());
+        let chunk = &points[start..end];
+        let mut builder = PathBuilder::new();
+        builder.move_to(chunk[0][0], chunk[0][1]);
+        // This iterator consumes exactly one point from the finite chunk per iteration.
+        for point in &chunk[1..] {
+            builder.line_to(point[0], point[1]);
+        }
+        let Some(path) = builder.finish() else {
+            return false;
+        };
+        pixmap.stroke_path(&path, paint, style, Transform::identity(), None);
+        if end == points.len() {
+            return true;
+        }
+        start = end - 1;
+    }
+    true
 }
 
 fn stroke_point_budget(width: u32, height: u32) -> usize {
@@ -1223,137 +1367,33 @@ fn stroke_point_budget(width: u32, height: u32) -> usize {
 }
 
 /// Drops samples that cannot move the visible line by half an output pixel.
-fn simplify_stroke_points(points: &[[f64; 2]], scale: f32) -> Vec<[f32; 2]> {
+fn simplify_stroke_points(
+    points: &[[f64; 2]],
+    output_scale: f32,
+    draw_scale: f32,
+    draw_offset: f32,
+) -> Vec<[f32; 2]> {
     let mut kept = Vec::with_capacity(points.len());
+    let mut previous_output = None;
+    // Each iteration consumes one input point and never revisits it, so simplification terminates.
     for point in points {
-        let output = [point[0] as f32 * scale, point[1] as f32 * scale];
-        if kept.last().is_none_or(|previous: &[f32; 2]| {
+        let output = [
+            point[0] as f32 * output_scale,
+            point[1] as f32 * output_scale,
+        ];
+        if previous_output.is_none_or(|previous: [f32; 2]| {
             let dx = output[0] - previous[0];
             let dy = output[1] - previous[1];
             dx.mul_add(dx, dy * dy) >= 0.25
         }) {
-            kept.push(output);
+            kept.push([
+                point[0] as f32 * draw_scale + draw_offset,
+                point[1] as f32 * draw_scale + draw_offset,
+            ]);
+            previous_output = Some(output);
         }
     }
     kept
-}
-
-/// Enforces the panel-wide budget while retaining endpoints and evenly spaced intermediates.
-fn cap_stroke_points(points: Vec<[f32; 2]>, limit: usize) -> (Vec<[f32; 2]>, bool) {
-    if points.len() <= limit {
-        return (points, false);
-    }
-    if limit < 2 {
-        return (Vec::new(), true);
-    }
-    let last = points.len() - 1;
-    let sampled = (0..limit)
-        .map(|slot| points[slot * last / (limit - 1)])
-        .collect();
-    (sampled, true)
-}
-
-/// Bounds the total output-pixel distance rasterized by a path. Long, scattered segments can
-/// otherwise be expensive even when their point count is below the panel-wide point budget.
-fn limit_stroke_raster_work(mut points: Vec<[f32; 2]>, limit: usize) -> (Vec<[f32; 2]>, bool) {
-    let mut limited = false;
-    while points.len() > 2 {
-        let work = stroke_raster_work(&points);
-        if work <= limit {
-            return (points, limited);
-        }
-        let target = ((points.len() - 1).saturating_mul(limit) / work)
-            .saturating_add(1)
-            .clamp(6.min(points.len() - 1), points.len() - 1);
-        points = evenly_sample_stroke_points(&points, target);
-        limited = true;
-    }
-    (points, limited)
-}
-
-fn stroke_raster_work(points: &[[f32; 2]]) -> usize {
-    points
-        .windows(2)
-        .map(|segment| {
-            let dx = segment[1][0] - segment[0][0];
-            let dy = segment[1][1] - segment[0][1];
-            dx.hypot(dy).ceil() as usize
-        })
-        .sum()
-}
-
-fn evenly_sample_stroke_points(points: &[[f32; 2]], target: usize) -> Vec<[f32; 2]> {
-    let last = points.len() - 1;
-    let mut indices = (0..target)
-        .map(|slot| slot * last / (target - 1))
-        .collect::<Vec<_>>();
-    let mut extent_anchors = Vec::new();
-    if target >= 6 {
-        let min_x = points
-            .iter()
-            .map(|point| point[0])
-            .fold(f32::INFINITY, f32::min);
-        let max_x = points
-            .iter()
-            .map(|point| point[0])
-            .fold(f32::NEG_INFINITY, f32::max);
-        let min_y = points
-            .iter()
-            .map(|point| point[1])
-            .fold(f32::INFINITY, f32::min);
-        let max_y = points
-            .iter()
-            .map(|point| point[1])
-            .fold(f32::NEG_INFINITY, f32::max);
-        for corner in [
-            [min_x, min_y],
-            [max_x, min_y],
-            [min_x, max_y],
-            [max_x, max_y],
-        ] {
-            let closest_segment = points
-                .windows(2)
-                .enumerate()
-                .min_by(|(_, left), (_, right)| {
-                    point_to_segment_distance_squared(corner, left)
-                        .total_cmp(&point_to_segment_distance_squared(corner, right))
-                })
-                .map(|(index, _)| index)
-                .expect("at least two stroke points");
-            indices.extend([closest_segment, closest_segment + 1]);
-            extent_anchors.push((closest_segment, corner));
-        }
-    }
-    indices.sort_unstable();
-    indices.dedup();
-    indices
-        .into_iter()
-        .map(|index| {
-            extent_anchors
-                .iter()
-                .rev()
-                .find_map(|(anchor_index, point)| (*anchor_index == index).then_some(*point))
-                .unwrap_or(points[index])
-        })
-        .collect()
-}
-
-fn point_to_segment_distance_squared(point: [f32; 2], segment: &[[f32; 2]]) -> f32 {
-    let start = segment[0];
-    let end = segment[1];
-    let dx = end[0] - start[0];
-    let dy = end[1] - start[1];
-    let length_squared = dx.mul_add(dx, dy * dy);
-    let projection = if length_squared > 0.0 {
-        ((point[0] - start[0]).mul_add(dx, (point[1] - start[1]) * dy) / length_squared)
-            .clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let closest = [start[0] + projection * dx, start[1] + projection * dy];
-    let offset_x = point[0] - closest[0];
-    let offset_y = point[1] - closest[1];
-    offset_x.mul_add(offset_x, offset_y * offset_y)
 }
 fn empty_placeholder(pixmap: &mut Pixmap, width: u32, height: u32) {
     let rect = Rect::from_xywh(
