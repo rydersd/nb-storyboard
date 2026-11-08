@@ -126,6 +126,9 @@ pub(super) fn render_key(
         .flat_map(|scene| &scene.shots)
         .enumerate()
     {
+        if board {
+            hasher.update(shot.duration.to_le_bytes());
+        }
         if shot.id != shot_id {
             continue;
         }
@@ -141,6 +144,9 @@ pub(super) fn render_key(
             hasher.update(caption.to_string().as_bytes());
         }
         for take in shot.takes.iter().filter(|take| take.id == take_id) {
+            if board {
+                hasher.update(take.name.as_bytes());
+            }
             for panel in take.panels.iter().filter(|panel| panel.id == panel_id) {
                 hasher.update(serde_json::to_vec(panel).unwrap_or_default());
                 if let Ok(paths) =
@@ -158,6 +164,7 @@ pub(super) fn render_key(
                 }
             }
         }
+        break;
     }
     hasher
         .finalize()
