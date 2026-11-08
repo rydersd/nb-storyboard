@@ -998,3 +998,33 @@ fn entity_order(value: Option<&Value>) -> Vec<&str> {
         .filter_map(|item| item.get("id").and_then(Value::as_str))
         .collect()
 }
+
+#[cfg(test)]
+mod summary_tests {
+    use super::op_summary;
+    use storyboard_core::{Author, Op};
+
+    #[test]
+    fn summaries_use_the_surface_names_and_do_not_claim_a_reopen() {
+        let reply = Op::ReplySticky {
+            sticky: "sticky-1".into(),
+            id: None,
+            text: "ok".into(),
+            kind: "comment".into(),
+            author: Author::Human,
+            created: "2026-11-07T00:00:00Z".into(),
+        };
+        assert_eq!(op_summary(&reply), "reply to sticky-1");
+        let across = Op::MoveShotBetweenScenes {
+            shot: "shot-1".into(),
+            scene: "scene-2".into(),
+            index: 0,
+        };
+        assert_eq!(op_summary(&across), "move-shot-to-scene shot-1 to scene-2 at 0");
+        let within = Op::MoveShot {
+            shot: "shot-1".into(),
+            index: 2,
+        };
+        assert_eq!(op_summary(&within), "reorder-shot shot-1 to 2");
+    }
+}
