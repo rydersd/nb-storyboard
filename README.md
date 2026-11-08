@@ -27,7 +27,7 @@ STORYBOARD="$PWD/storyboard-x86_64-apple-darwin/storyboard"
 The release binaries are unsigned and not notarized. Gatekeeper will block the first run; remove the quarantine attribute, then check the binary:
 
 ```sh
-xattr -d com.apple.quarantine "$STORYBOARD"
+xattr -d com.apple.quarantine "$STORYBOARD" 2>/dev/null || true  # only browser downloads are quarantined
 "$STORYBOARD" --version
 ```
 
