@@ -11,7 +11,8 @@ use image::{DynamicImage, ImageFormat, Rgba, RgbaImage, imageops};
 
 use crate::history::history;
 use crate::project::{
-    PROJECT_FILE, StoreError, ensure_real_directory, read_project_unvalidated, reject_symlink,
+    PROJECT_FILE, StoreError, ensure_owned_directory, ensure_real_directory,
+    read_project_unvalidated, reject_symlink,
 };
 
 #[derive(Debug)]
@@ -32,6 +33,9 @@ pub struct IndexEntry {
     pub aspect: String,
     pub modified: String,
     pub thumbnail: Option<PathBuf>,
+    /// Why the project could not be read; the other fields are then placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,11 +75,43 @@ pub fn index(workspace: &Workspace) -> Result<Vec<IndexEntry>, StoreError> {
     for path in &workspace.projects {
         match index_project(&workspace.root, path) {
             Ok(entry) => entries.push(entry),
-            Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            // Skip only a project whose document vanished mid-scan; any other failure is listed.
+            Err(StoreError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !path.join(PROJECT_FILE).exists() => {}
+            Err(error) => entries.push(broken_entry(&workspace.root, path, &error)),
         }
     }
     Ok(entries)
+}
+
+/// One unreadable project is listed with its problem, so it never hides the rest.
+fn broken_entry(root: &Path, dir: &Path, error: &StoreError) -> IndexEntry {
+    let path = dir.strip_prefix(root).unwrap_or(dir).to_path_buf();
+    let title = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let modified = dir
+        .join(PROJECT_FILE)
+        .metadata()
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(format_system_time)
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".into());
+    IndexEntry {
+        path,
+        title,
+        scene_count: 0,
+        shot_count: 0,
+        duration: 0,
+        unresolved_stickies: 0,
+        last_author: None,
+        aspect: String::new(),
+        modified,
+        thumbnail: None,
+        problem: Some(format!("{}: {error}", PROJECT_FILE)),
+    }
 }
 
 fn index_project(root: &Path, dir: &Path) -> Result<IndexEntry, StoreError> {
@@ -122,13 +158,19 @@ fn index_project(root: &Path, dir: &Path) -> Result<IndexEntry, StoreError> {
         aspect: format_aspect(project.format.width, project.format.height),
         modified: modified.clone(),
         thumbnail,
+        problem: None,
     };
     write_cached(dir, metadata.len(), &modified, &entry, thumbnail_inputs)?;
     Ok(entry)
 }
 
 fn read_cached(dir: &Path, size: u64, modified: &str) -> Result<Option<IndexEntry>, StoreError> {
-    ensure_real_directory(&dir.join(".cache"))?;
+    let cache = dir.join(".cache");
+    match cache.symlink_metadata() {
+        // A fresh clone has no .cache (it is git-ignored): a cold miss, not a vanished project.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => ensure_real_directory(&cache)?,
+    }
     let path = dir.join(".cache/index.json");
     match path.symlink_metadata() {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -173,7 +215,7 @@ fn write_cached(
     thumbnail_inputs: Option<ThumbnailInputs>,
 ) -> Result<(), StoreError> {
     let cache = dir.join(".cache");
-    ensure_real_directory(&cache)?;
+    ensure_owned_directory(&cache)?;
     let path = cache.join("index.json");
     reject_symlink(&path)?;
     let mut file = OpenOptions::new()

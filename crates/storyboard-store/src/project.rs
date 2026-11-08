@@ -606,6 +606,15 @@ pub(crate) fn ensure_real_directory(path: &Path) -> Result<(), StoreError> {
         Ok(())
     }
 }
+/// Creates a git-ignored folder such as `.cache` when a fresh clone lacks it, then refuses it
+/// unless it is a real directory (never a symlink).
+pub(crate) fn ensure_owned_directory(path: &Path) -> Result<(), StoreError> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => ensure_real_directory(path),
+        Err(error) => Err(StoreError::Io(error)),
+    }
+}
 pub(crate) fn reject_symlink(path: &Path) -> Result<(), StoreError> {
     match path.symlink_metadata() {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(StoreError::Io(io::Error::new(
