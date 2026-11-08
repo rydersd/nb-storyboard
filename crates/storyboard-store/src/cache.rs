@@ -10,7 +10,7 @@ use crate::project::{StoreError, ensure_real_directory};
 pub fn cache_put(dir: &Path, bytes: &[u8]) -> Result<PathBuf, StoreError> {
     let key = hex(Sha256::digest(bytes));
     let cache_root = dir.join(".cache");
-    ensure_real_directory(&cache_root)?;
+    ensure_cache_directory(&cache_root)?;
     let cache = cache_root.join("content");
     ensure_cache_directory(&cache)?;
     let path = cache.join(&key);
