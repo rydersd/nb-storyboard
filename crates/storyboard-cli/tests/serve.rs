@@ -355,7 +355,10 @@ fn serve_board_render_changes_when_earlier_shot_duration_changes() {
     assert_eq!(status, 200, "{result}");
     let (status, _, after) = request(served.port, "GET", path, &[], None);
     assert_eq!(status, 200);
-    assert!(before != after, "board caption must show the new start frame");
+    assert!(
+        before != after,
+        "board caption must show the new start frame"
+    );
 }
 
 #[test]
@@ -370,7 +373,9 @@ fn serve_panel_urls_are_not_browser_immutable() {
     );
     assert_eq!(status, 200);
     assert!(
-        headers.to_ascii_lowercase().contains("cache-control: no-store"),
+        headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
         "the same URL can render new content after a commit: {headers}"
     );
 }
