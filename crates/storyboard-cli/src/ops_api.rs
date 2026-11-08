@@ -16,6 +16,7 @@ use crate::args::{CutSheetArgs, PanelImageArgs};
 #[derive(Debug)]
 pub enum ApiError {
     MissingBaseVersion,
+    Authorship { message: String },
     Usage { message: String },
     Validation { message: String, valid: Vec<String> },
     Op(OpError),
@@ -125,9 +126,9 @@ pub fn commit_ops(
             .into_iter()
             .any(|sticky_author| sticky_author != &author)
         {
-            return Err(validation(
-                "a write may only create stickies under its own author",
-            ));
+            return Err(ApiError::Authorship {
+                message: "a write may only create stickies under its own author".into(),
+            });
         }
     }
     let before = project_ids(&open(dir)?.project);
@@ -397,8 +398,21 @@ pub fn schema(op: Option<&str>) -> Result<Value, ApiError> {
             .ok_or_else(|| options("unknown operation", op_names()))?;
         return Ok(json!({"op": shape}));
     }
-    let layers = serde_json::to_value(schemars::schema_for!(storyboard_core::Layer))
+    let common = serde_json::to_value(schemars::schema_for!(storyboard_core::Layer))
         .map_err(|error| validation(error.to_string()))?;
+    let layer = |required: Vec<&str>, properties: Value| {
+        json!({
+            "allOf": [common.clone()],
+            "required": required,
+            "properties": properties,
+        })
+    };
+    let layers = json!({
+        "image": layer(vec!["src"], json!({"src": {"type": "string"}, "fit": {"enum": ["contain", "cover", "fill"]}, "crop": {"type": "object"}})),
+        "text": layer(vec!["text", "font_size", "weight", "align", "color"], json!({"text": {"type": "string"}, "font_size": {"type": "number"}, "weight": {"enum": ["regular", "bold"]}, "align": {"enum": ["left", "center", "right"]}, "color": {"type": "string"}})),
+        "solid": layer(vec!["fill"], json!({"fill": {"type": "string"}})),
+        "box": layer(Vec::new(), json!({})),
+    });
     Ok(json!({"ops": schema, "layers": layers}))
 }
 
@@ -729,6 +743,13 @@ pub fn map_error(error: ApiError) -> Value {
             Vec::new(),
             Vec::new(),
         ),
+        ApiError::Authorship { message } => (
+            "authorship",
+            message,
+            "create stickies with the active author only".into(),
+            Vec::new(),
+            Vec::new(),
+        ),
         ApiError::Usage { message } => (
             "usage",
             message,
@@ -823,9 +844,7 @@ pub fn map_error(error: ApiError) -> Value {
     body.insert("kind".into(), Value::String(kind.into()));
     body.insert("message".into(), Value::String(message));
     body.insert("hint".into(), Value::String(hint));
-    if !valid.is_empty() {
-        body.insert("valid".into(), json!(valid));
-    }
+    body.insert("valid".into(), json!(valid));
     if !issues.is_empty() {
         body.insert("issues".into(), Value::Array(issues));
     }

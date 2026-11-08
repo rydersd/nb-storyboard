@@ -29,6 +29,8 @@ pub struct WriteArgs {
 
 #[derive(Subcommand)]
 pub enum Command {
+    #[command(about = "Serve MCP tools over standard input and output")]
+    Mcp(McpArgs),
     #[command(about = "Create an empty project")]
     New(NewArgs),
     #[command(about = "Add a scene")]
@@ -90,6 +92,12 @@ pub enum Command {
     Notes(NotesArgs),
     #[command(about = "Print public operation and layer shapes")]
     Schema(SchemaArgs),
+}
+
+#[derive(Args)]
+pub struct McpArgs {
+    #[arg(help = "Workspace folder containing projects")]
+    pub workspace: PathBuf,
 }
 
 #[derive(Args)]

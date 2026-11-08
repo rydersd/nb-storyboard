@@ -8,6 +8,13 @@ fn main() {
     match Cli::try_parse() {
         Ok(cli) => {
             let pretty = cli.pretty;
+            if let storyboard_cli::args::Command::Mcp(args) = cli.command {
+                if let Err(error) = storyboard_cli::mcp::run(&args.workspace) {
+                    let _ = writeln!(std::io::stderr(), "{}", ops_api::map_error(error));
+                    std::process::exit(1);
+                }
+                return;
+            }
             let is_show = matches!(cli.command, storyboard_cli::args::Command::Show(_));
             match commands::run(cli.command) {
                 Ok(value) => print(value, pretty, is_show, 0),

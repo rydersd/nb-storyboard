@@ -1,8 +1,9 @@
-mod mcp;
+#[path = "support/mcp.rs"]
+mod support;
 
 use serde_json::json;
 
-use mcp::{Mcp, create_project, error, result};
+use support::{Mcp, create_project, error, result};
 
 #[test]
 fn law_containment_mcp_render_never_overwrites_project_document() {
