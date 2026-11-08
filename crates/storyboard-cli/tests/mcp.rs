@@ -58,9 +58,10 @@ fn mcp_every_tool_schema_matches_its_cli_arguments() {
         let actual: BTreeSet<_> = properties.keys().cloned().collect();
         let mut expected = BTreeSet::new();
         let mut required = BTreeSet::new();
-        let is_write = command
-            .get_arguments()
-            .any(|argument| argument.get_id().as_str() == "author");
+        let is_write = command.get_name() != "notes"
+            && command
+                .get_arguments()
+                .any(|argument| argument.get_id().as_str() == "author");
         for argument in command.get_arguments() {
             let id = argument.get_id().as_str();
             if id == "author" || id == "pretty" {
@@ -275,6 +276,70 @@ fn mcp_render_refuses_sibling_project_json() {
         fs::read(sibling.join("project.json")).expect("sibling project"),
         before
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_render_replaces_hardlink_without_touching_sibling() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (workspace, project, version) = create_project();
+    let mut mcp = Mcp::start(workspace.path(), "Codex");
+    let scene = result(&mcp.tool(
+        "add_scene",
+        json!({"project": project, "base_version": version, "title": "Opening"}),
+    ));
+    let _shot = result(&mcp.tool("add_shot", json!({"project": project, "base_version": scene["version"], "scene": "scene-1", "title": "Arrival"})));
+    let sibling = workspace.path().join("sibling");
+    result(&mcp.tool("new", json!({"project": "sibling", "title": "Sibling"})));
+    let sibling_document = sibling.join("project.json");
+    let before = fs::read(&sibling_document).expect("sibling project");
+    let output = workspace.path().join("hl.png");
+    fs::hard_link(&sibling_document, &output).expect("hardlink output to sibling document");
+
+    let rendered = mcp.tool(
+        "panel_image",
+        json!({"project": project, "at": "1", "out": "hl.png", "width": 64}),
+    );
+
+    assert_eq!(
+        rendered.pointer("/result/content/0/type"),
+        Some(&json!("image"))
+    );
+    assert!(
+        fs::read(&sibling_document).expect("sibling project after render") == before,
+        "render changed sibling project.json through the output hardlink"
+    );
+    assert_eq!(
+        &fs::read(&output).expect("PNG output")[..8],
+        b"\x89PNG\r\n\x1a\n"
+    );
+    assert_eq!(fs::metadata(&output).expect("output metadata").nlink(), 1);
+}
+
+#[test]
+fn mcp_read_only_tools_do_not_advertise_full() {
+    let (workspace, _project, _version) = create_project();
+    let mut mcp = Mcp::start(workspace.path(), "Codex");
+    let listed = mcp.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().expect("tools");
+    for name in [
+        "sources",
+        "show",
+        "panel_image",
+        "cut_sheet",
+        "notes",
+        "schema",
+    ] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"));
+        assert!(
+            tool["inputSchema"]["properties"].get("full").is_none(),
+            "read-only tool {name} advertises full"
+        );
+    }
 }
 
 #[test]

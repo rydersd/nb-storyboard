@@ -849,6 +849,114 @@ fn cli_render_refuses_sibling_project() {
     assert!(sibling_created["version"].is_string());
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_render_replaces_hardlink_without_touching_sibling() {
+    use std::os::unix::fs::MetadataExt;
+
+    let workspace = TempDir::new().expect("workspace");
+    let project = workspace.path().join("story");
+    let sibling = workspace.path().join("sibling");
+    let created = json(storyboard().args([
+        "new",
+        project.to_str().expect("UTF-8 project"),
+        "--title",
+        "Story",
+    ]));
+    json(storyboard().args([
+        "new",
+        sibling.to_str().expect("UTF-8 sibling"),
+        "--title",
+        "Sibling",
+    ]));
+    let _version = add_opening_shot(
+        &project,
+        created["version"].as_str().expect("project version"),
+    );
+    let sibling_document = sibling.join("project.json");
+    let before = fs::read(&sibling_document).expect("sibling document");
+    let output = workspace.path().join("hl.png");
+    fs::hard_link(&sibling_document, &output).expect("hardlink output to sibling document");
+
+    json(storyboard().args([
+        "cut-sheet",
+        project.to_str().expect("UTF-8 project"),
+        "--out",
+        output.to_str().expect("UTF-8 output"),
+    ]));
+
+    assert!(
+        fs::read(&sibling_document).expect("sibling document after render") == before,
+        "render changed sibling project.json through the output hardlink"
+    );
+    assert_png(&output);
+    assert_eq!(fs::metadata(&output).expect("output metadata").nlink(), 1);
+}
+
+#[test]
+fn cli_new_refuses_target_whose_ancestor_is_project() {
+    let workspace = TempDir::new().expect("workspace");
+    let project = workspace.path().join("Story");
+    json(storyboard().args([
+        "new",
+        project.to_str().expect("UTF-8 project"),
+        "--title",
+        "Story",
+    ]));
+
+    let nested = project.join("nested");
+    let rejected = error(storyboard().args([
+        "new",
+        nested.to_str().expect("UTF-8 nested project"),
+        "--title",
+        "Nested",
+    ]));
+    assert_eq!(rejected["error"]["kind"], "validation");
+    assert!(!nested.join("project.json").exists());
+
+    let case_variant = workspace.path().join("sTORY");
+    if fs::canonicalize(&case_variant).ok() == fs::canonicalize(&project).ok() {
+        let nested = case_variant.join("case-nested");
+        let rejected = error(storyboard().args([
+            "new",
+            nested.to_str().expect("UTF-8 case-variant project"),
+            "--title",
+            "Case nested",
+        ]));
+        assert_eq!(rejected["error"]["kind"], "validation");
+        assert!(!project.join("case-nested/project.json").exists());
+    }
+}
+
+#[test]
+fn cli_render_allows_parent_segments_outside_projects() {
+    let workspace = TempDir::new().expect("workspace");
+    let caller = workspace.path().join("caller");
+    let renders = workspace.path().join("renders");
+    fs::create_dir(&caller).expect("caller directory");
+    fs::create_dir(&renders).expect("renders directory");
+    let project = workspace.path().join("story");
+    let created = json(storyboard().args([
+        "new",
+        project.to_str().expect("UTF-8 project"),
+        "--title",
+        "Story",
+    ]));
+    let _version = add_opening_shot(
+        &project,
+        created["version"].as_str().expect("project version"),
+    );
+
+    json(storyboard().current_dir(&caller).args([
+        "cut-sheet",
+        project.to_str().expect("UTF-8 project"),
+        "--out",
+        "../renders/x.png",
+    ]));
+
+    assert_png(&renders.join("x.png"));
+}
+
 #[test]
 fn cli_actionable_errors_list_valid_choices() {
     let (_workspace, dir, version) = new_project();
