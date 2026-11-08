@@ -97,6 +97,57 @@ fn assert_refuses_without_overwrite(command: &mut Command, project: &Path) {
     );
 }
 
+fn runnable_shell_blocks(readme: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut current = None;
+
+    for line in readme.lines() {
+        if line == "```sh runnable" {
+            assert!(current.is_none(), "runnable shell blocks cannot nest");
+            current = Some(String::new());
+        } else if line == "```" {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
+        } else if let Some(block) = &mut current {
+            block.push_str(line);
+            block.push('\n');
+        }
+    }
+
+    assert!(current.is_none(), "README has an unclosed runnable shell block");
+    blocks
+}
+
+#[test]
+fn cli_readme_commands_are_real() {
+    let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))
+        .expect("read README");
+    let blocks = runnable_shell_blocks(&readme);
+    assert!(
+        !blocks.is_empty(),
+        "README must mark its executable walkthrough shell blocks as `sh runnable`"
+    );
+
+    let workspace = TempDir::new().expect("temporary README workspace");
+    let output = Command::new("sh")
+        .args(["-eu", "-c", &blocks.join("\n")])
+        .current_dir(workspace.path())
+        .env("STORYBOARD", assert_cmd::cargo::cargo_bin("storyboard"))
+        .env("WORKSPACE", workspace.path())
+        .output()
+        .expect("run README walkthrough");
+    assert!(
+        output.status.success(),
+        "README walkthrough failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(workspace.path().join("night-station/project.json").is_file());
+    assert!(workspace.path().join("night-station/panel.png").is_file());
+    assert!(workspace.path().join("night-station/cut-sheet.png").is_file());
+}
+
 #[test]
 fn cli_walkthrough_builds_four_shots_without_json() {
     let (workspace, dir, mut version) = new_project();
