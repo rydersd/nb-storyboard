@@ -560,6 +560,130 @@ fn mcp_describe_reads_panel_layers() {
 }
 
 #[test]
+fn mcp_surface_verbs_execute_without_raw_ops() {
+    let (workspace, project, mut version) = create_project();
+    let mut mcp = Mcp::start(workspace.path(), "Codex");
+    let mut call = |name: &str, mut arguments: serde_json::Map<String, Value>| {
+        arguments.insert("project".into(), json!(project));
+        arguments.insert("base_version".into(), json!(version));
+        let value = result(&mcp.tool(name, Value::Object(arguments)));
+        version = value["version"].as_str().unwrap().to_owned();
+    };
+    call(
+        "add_scene",
+        json!({"title":"One"}).as_object().unwrap().clone(),
+    );
+    call(
+        "add_scene",
+        json!({"title":"Two"}).as_object().unwrap().clone(),
+    );
+    call(
+        "add_shot",
+        json!({"scene":"scene-1","title":"A"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "add_shot",
+        json!({"scene":"scene-1","title":"B"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "add_text",
+        json!({"at":1,"text":"Door"}).as_object().unwrap().clone(),
+    );
+    call(
+        "reorder_shot",
+        json!({"shot":"shot-2","index":0})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "move_shot_to_scene",
+        json!({"shot":"shot-2","scene":"scene-2","index":0})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "add_ref",
+        json!({"shot":"shot-1","reference":"sources/gone.png"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "remove_ref",
+        json!({"shot":"shot-1","reference":"sources/gone.png"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "add_cut",
+        json!({"name":"Alt"}).as_object().unwrap().clone(),
+    );
+    call(
+        "set_active_cut",
+        json!({"cut":"cut-1"}).as_object().unwrap().clone(),
+    );
+    call(
+        "add_clip",
+        json!({"cut":"cut-1","shot":"shot-1"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "add_clip",
+        json!({"cut":"cut-1","shot":"shot-2"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "reorder_clip",
+        json!({"cut":"cut-1","clip":"clip-2","index":0})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "remove_clip",
+        json!({"cut":"cut-1","clip":"clip-1"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "remove_layer",
+        json!({"shot":"shot-1","take":"take-1","panel":"panel-1","layer":"layer-1"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "remove_panel",
+        json!({"shot":"shot-1","take":"take-1","panel":"panel-1"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    call(
+        "remove_shot",
+        json!({"shot":"shot-1"}).as_object().unwrap().clone(),
+    );
+    call(
+        "remove_scene",
+        json!({"scene":"scene-1"}).as_object().unwrap().clone(),
+    );
+}
+
+#[test]
 fn mcp_rejects_unknown_arguments_and_every_at_accepts_integer() {
     let (workspace, project, version) = create_project();
     let mut mcp = Mcp::start(workspace.path(), "Codex");

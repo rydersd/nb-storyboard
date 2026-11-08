@@ -639,6 +639,124 @@ fn cli_has_human_verbs_for_removal_branching_reorder_and_refs() {
 }
 
 #[test]
+fn cli_surface_verbs_execute_without_json() {
+    let (_workspace, dir, mut version) = new_project();
+    version = write_version(&dir, &version, &["add-scene", "--title", "One"]);
+    version = write_version(&dir, &version, &["add-scene", "--title", "Two"]);
+    version = write_version(
+        &dir,
+        &version,
+        &["add-shot", "--scene", "scene-1", "--title", "A"],
+    );
+    version = write_version(
+        &dir,
+        &version,
+        &["add-shot", "--scene", "scene-1", "--title", "B"],
+    );
+    version = write_version(&dir, &version, &["add-text", "--at", "1", "--text", "Door"]);
+    version = write_version(
+        &dir,
+        &version,
+        &["reorder-shot", "--shot", "shot-2", "--index", "0"],
+    );
+    version = write_version(
+        &dir,
+        &version,
+        &[
+            "move-shot-to-scene",
+            "--shot",
+            "shot-2",
+            "--scene",
+            "scene-2",
+            "--index",
+            "0",
+        ],
+    );
+    version = write_version(
+        &dir,
+        &version,
+        &[
+            "add-ref",
+            "--shot",
+            "shot-1",
+            "--reference",
+            "sources/gone.png",
+        ],
+    );
+    version = write_version(
+        &dir,
+        &version,
+        &[
+            "remove-ref",
+            "--shot",
+            "shot-1",
+            "--reference",
+            "sources/gone.png",
+        ],
+    );
+    version = write_version(&dir, &version, &["add-cut", "--name", "Alt"]);
+    version = write_version(&dir, &version, &["set-active-cut", "--cut", "cut-1"]);
+    version = write_version(
+        &dir,
+        &version,
+        &["add-clip", "--cut", "cut-1", "--shot", "shot-1"],
+    );
+    version = write_version(
+        &dir,
+        &version,
+        &["add-clip", "--cut", "cut-1", "--shot", "shot-2"],
+    );
+    version = write_version(
+        &dir,
+        &version,
+        &[
+            "reorder-clip",
+            "--cut",
+            "cut-1",
+            "--clip",
+            "clip-2",
+            "--index",
+            "0",
+        ],
+    );
+    version = write_version(
+        &dir,
+        &version,
+        &["remove-clip", "--cut", "cut-1", "--clip", "clip-1"],
+    );
+    version = write_version(
+        &dir,
+        &version,
+        &[
+            "remove-layer",
+            "--shot",
+            "shot-1",
+            "--take",
+            "take-1",
+            "--panel",
+            "panel-1",
+            "--layer",
+            "layer-1",
+        ],
+    );
+    version = write_version(
+        &dir,
+        &version,
+        &[
+            "remove-panel",
+            "--shot",
+            "shot-1",
+            "--take",
+            "take-1",
+            "--panel",
+            "panel-1",
+        ],
+    );
+    version = write_version(&dir, &version, &["remove-shot", "--shot", "shot-1"]);
+    let _version = write_version(&dir, &version, &["remove-scene", "--scene", "scene-1"]);
+}
+
+#[test]
 fn cli_failed_new_removes_created_project_folder() {
     let workspace = TempDir::new().unwrap();
     let project = workspace.path().join("invalid");
