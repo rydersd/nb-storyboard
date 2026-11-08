@@ -937,6 +937,201 @@ fn render_scattered_stroke_points_is_bounded() {
 }
 
 #[test]
+fn render_hatching_and_circle_finish_at_supported_widths() {
+    let mut project = fixture();
+    let panel = panel(&mut project, 0);
+    panel.background = "black".into();
+    panel.layers.clear();
+    panel.strokes = (0..180)
+        .map(|line| Stroke {
+            color: "red".into(),
+            width: 1.0,
+            points: vec![[0.0, f64::from(line * 5)], [1440.0, f64::from(line * 5)]],
+            extra: Default::default(),
+        })
+        .collect();
+    let centre = [720.0, 450.0];
+    let radius = 200.0;
+    panel.strokes.push(Stroke {
+        color: "white".into(),
+        width: 12.0,
+        points: (0..200)
+            .map(|sample| {
+                let angle = sample as f64 * std::f64::consts::TAU / 199.0;
+                [
+                    centre[0] + radius * angle.cos(),
+                    centre[1] + radius * angle.sin(),
+                ]
+            })
+            .collect(),
+        extra: Default::default(),
+    });
+
+    for width in [320, 1440, 8192] {
+        let started = Instant::now();
+        let rendered = render_panel(
+            &project,
+            Path::new("."),
+            "shot-1",
+            "take-1",
+            "panel-1",
+            width,
+            RenderMode::Stage,
+        )
+        .expect("hatching and circle render");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{width}px render exceeded the debug-time regression bound"
+        );
+        let pixels = rgba(&rendered);
+        let scale = f64::from(width) / 1440.0;
+        let first_hatch_y = (100.0 * scale).round() as u32;
+        let second_hatch_y = (105.0 * scale).round() as u32;
+        assert_ne!(first_hatch_y, second_hatch_y);
+        for y in [first_hatch_y, second_hatch_y] {
+            let pixel = pixels.get_pixel((40.0 * scale).round() as u32, y);
+            assert!(
+                pixel[0] > 100 && pixel[1] < 100,
+                "hatch line is missing at output row {y} for {width}px"
+            );
+        }
+        for sample in 0..72 {
+            let angle = sample as f64 * std::f64::consts::TAU / 72.0;
+            let x = ((centre[0] + radius * angle.cos()) * scale).round() as u32;
+            let y = ((centre[1] + radius * angle.sin()) * scale).round() as u32;
+            assert!(
+                pixels.get_pixel(x, y)[1] > 100,
+                "circle ink is missing at sample {sample} for {width}px"
+            );
+        }
+    }
+}
+
+#[test]
+fn render_stroke_never_invents_extent_anchor_points() {
+    let mut project = fixture();
+    let panel = panel(&mut project, 0);
+    panel.background = "black".into();
+    panel.layers.clear();
+    let diamond = [
+        [920.0, 450.0],
+        [720.0, 650.0],
+        [520.0, 450.0],
+        [720.0, 250.0],
+    ];
+    panel.strokes = vec![Stroke {
+        color: "white".into(),
+        width: 12.0,
+        points: (0..4_001).map(|index| diamond[index % 4]).collect(),
+        extra: Default::default(),
+    }];
+
+    let pixels = rgba(
+        &render_panel(
+            &project,
+            Path::new("."),
+            "shot-1",
+            "take-1",
+            "panel-1",
+            320,
+            RenderMode::Stage,
+        )
+        .expect("repeated diamond renders"),
+    );
+    let output_diamond = [
+        [204.444_f64, 100.0],
+        [160.0, 144.444],
+        [115.556, 100.0],
+        [160.0, 55.556],
+    ];
+    for (x, y, pixel) in pixels.enumerate_pixels() {
+        if pixel.0[..3] == [0, 0, 0] {
+            continue;
+        }
+        let point = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+        let distance_squared = (0..4)
+            .map(|index| {
+                let start = output_diamond[index];
+                let end = output_diamond[(index + 1) % 4];
+                let delta = [end[0] - start[0], end[1] - start[1]];
+                let length_squared = delta[0] * delta[0] + delta[1] * delta[1];
+                let projection = (((point[0] - start[0]) * delta[0]
+                    + (point[1] - start[1]) * delta[1])
+                    / length_squared)
+                    .clamp(0.0, 1.0);
+                let closest = [
+                    start[0] + projection * delta[0],
+                    start[1] + projection * delta[1],
+                ];
+                (point[0] - closest[0]).powi(2) + (point[1] - closest[1]).powi(2)
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            distance_squared <= 9.0,
+            "stroke preparation invented ink at ({x}, {y}), away from every input segment"
+        );
+    }
+}
+
+#[test]
+fn render_over_cap_panel_drops_trailing_strokes_as_whole_strokes() {
+    let mut earlier_only = fixture();
+    let earlier_panel = panel(&mut earlier_only, 0);
+    earlier_panel.background = "black".into();
+    earlier_panel.layers.clear();
+    earlier_panel.strokes = vec![Stroke {
+        color: "white".into(),
+        width: 1440.0,
+        points: (0..30_000)
+            .map(|index| [if index % 2 == 0 { 0.0 } else { 1440.0 }, 0.0])
+            .collect(),
+        extra: Default::default(),
+    }];
+    let earlier = render_panel(
+        &earlier_only,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        1,
+        RenderMode::Stage,
+    )
+    .expect("earlier stroke renders");
+
+    let mut over_cap = earlier_only.clone();
+    panel(&mut over_cap, 0).strokes.push(Stroke {
+        color: "red".into(),
+        width: 1440.0,
+        points: (0..30_000)
+            .map(|index| [if index % 2 == 0 { 0.0 } else { 1440.0 }, 0.0])
+            .collect(),
+        extra: Default::default(),
+    });
+    let rendered = render_panel(
+        &over_cap,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        1,
+        RenderMode::Stage,
+    )
+    .expect("over-cap panel renders");
+
+    assert_eq!(
+        rendered.png, earlier.png,
+        "the kept prefix must be byte-for-byte intact"
+    );
+    let drop_warnings = rendered
+        .warnings
+        .iter()
+        .filter(|warning| warning.message.contains("dropped"))
+        .collect::<Vec<_>>();
+    assert_eq!(drop_warnings.len(), 1, "one panel-wide warning is emitted");
+    assert!(drop_warnings[0].message.contains("1 trailing stroke"));
+}
+
+#[test]
 fn render_large_text_is_not_hard_capped_below_canvas_height() {
     let mut project = fixture();
     project.format.width = 3840;
