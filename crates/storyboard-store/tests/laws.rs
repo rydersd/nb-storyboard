@@ -479,8 +479,20 @@ fn law_unbroken_history_recovers_each_crash_point() {
             .expect("crash worker");
         assert!(!status.success(), "worker did not crash at {point}");
 
-        open(directory.path()).unwrap_or_else(|error| panic!("reopen after {point}: {error}"));
-        let current = open(directory.path()).expect("current").version;
+        let reopened =
+            open(directory.path()).unwrap_or_else(|error| panic!("reopen after {point}: {error}"));
+        let crashed_scene = format!("scene-{point}");
+        let landed = matches!(point, "after_rename" | "after_log");
+        assert_eq!(
+            reopened
+                .project
+                .scenes
+                .iter()
+                .any(|scene| scene.id == crashed_scene),
+            landed,
+            "unexpected landing state at {point}"
+        );
+        let current = reopened.version;
         commit(
             directory.path(),
             &current,
@@ -491,6 +503,17 @@ fn law_unbroken_history_recovers_each_crash_point() {
         .expect("follow-up commit after recovery");
         let mut records = history(directory.path(), usize::MAX).expect("history");
         records.reverse();
+        if landed {
+            assert!(
+                records.iter().any(|record| {
+                    record.author == agent("crash-worker")
+                        && record.ops.iter().any(|op| {
+                            matches!(op, Op::AddScene { id: Some(id), .. } if id == &crashed_scene)
+                        })
+                }),
+                "landed commit lost its original author at {point}"
+            );
+        }
         for pair in records.windows(2) {
             assert_eq!(pair[1].parent, pair[0].version, "broken history at {point}");
         }
