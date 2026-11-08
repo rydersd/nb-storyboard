@@ -540,3 +540,91 @@ fn mcp_forged_sticky_author_is_refused() {
             .contains("own author")
     );
 }
+
+#[test]
+fn mcp_describe_reads_panel_layers() {
+    let (workspace, project, version) = create_project();
+    let mut mcp = Mcp::start(workspace.path(), "Codex");
+    let scene = result(&mcp.tool(
+        "add_scene",
+        json!({"project": project, "base_version": version, "title": "Opening"}),
+    ));
+    let shot = result(&mcp.tool("add_shot", json!({"project": project, "base_version": scene["version"], "scene": "scene-1", "title": "Arrival"})));
+    result(&mcp.tool(
+        "add_text",
+        json!({"project": project, "base_version": shot["version"], "at": 1, "text": "Door"}),
+    ));
+    let described = result(&mcp.tool("describe", json!({"project": project, "at": 1})));
+    assert_eq!(described["layers"][0]["id"], "layer-1");
+    assert_eq!(described["layers"][0]["text"], "Door");
+}
+
+#[test]
+fn mcp_rejects_unknown_arguments_and_every_at_accepts_integer() {
+    let (workspace, project, version) = create_project();
+    let mut mcp = Mcp::start(workspace.path(), "Codex");
+    let rejected = error(&mcp.tool("show", json!({"project": project, "surprise": true})));
+    assert_eq!(rejected["error"]["kind"], "validation");
+    let forged = error(&mcp.tool(
+        "add_scene",
+        json!({"project": project, "base_version": version, "title": "Opening", "author": "human"}),
+    ));
+    assert_eq!(forged["error"]["kind"], "validation");
+
+    let scene = result(&mcp.tool(
+        "add_scene",
+        json!({"project": project, "base_version": version, "title": "Opening"}),
+    ));
+    let shot = result(&mcp.tool("add_shot", json!({"project": project, "base_version": scene["version"], "scene": "scene-1", "title": "Arrival"})));
+    let text = result(&mcp.tool(
+        "add_text",
+        json!({"project": project, "base_version": shot["version"], "at": 1, "text": "Door"}),
+    ));
+    assert!(text["version"].is_string());
+}
+
+#[test]
+fn mcp_notes_schema_advertises_author_and_empty_render_warns() {
+    let (workspace, project, version) = create_project();
+    let mut mcp = Mcp::start(workspace.path(), "Codex");
+    let listed = mcp.request("tools/list", json!({}));
+    let notes = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "notes")
+        .unwrap();
+    assert!(notes["inputSchema"]["properties"]["author"].is_object());
+    let scene = result(&mcp.tool(
+        "add_scene",
+        json!({"project": project, "base_version": version, "title": "Opening"}),
+    ));
+    result(&mcp.tool("add_shot", json!({"project": project, "base_version": scene["version"], "scene": "scene-1", "title": "Arrival"})));
+    let response = mcp.tool(
+        "panel_image",
+        json!({"project": project, "at": 1, "width": 64}),
+    );
+    let rendered: Value = serde_json::from_str(
+        response
+            .pointer("/result/content/1/text")
+            .and_then(Value::as_str)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        rendered["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning["message"] == "panel is empty; placeholder drawn")
+    );
+}
+
+#[test]
+fn mcp_malformed_json_line_gets_parse_error() {
+    let (workspace, _project, _version) = create_project();
+    let mut mcp = Mcp::start(workspace.path(), "Codex");
+    let response = mcp.raw_line("{not json");
+    assert_eq!(response["error"]["code"], -32700);
+    assert_eq!(response["id"], Value::Null);
+}
