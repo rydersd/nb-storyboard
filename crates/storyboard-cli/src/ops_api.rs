@@ -1,7 +1,9 @@
 use std::{
     collections::BTreeSet,
-    fs,
+    fs::{self, File, OpenOptions},
+    io::Write,
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde_json::{Map, Value, json};
@@ -100,6 +102,7 @@ pub fn create_project(
     width: u32,
     height: u32,
 ) -> Result<Value, ApiError> {
+    refuse_project_ancestor(dir)?;
     let loaded = create(
         dir,
         title,
@@ -615,8 +618,7 @@ fn panel_image_with_root(
             encode_id(&panel)
         ))
     });
-    let path = checked_render_path(&args.dir, &path, workspace)?;
-    fs::write(&path, rendered.png).map_err(StoreError::from)?;
+    let path = write_render_png(&args.dir, &path, workspace, &rendered.png)?;
     Ok(
         json!({"path": path, "width": rendered.width, "height": rendered.height, "warnings": rendered.warnings}),
     )
@@ -659,8 +661,7 @@ fn cut_sheet_with_root(args: CutSheetArgs, workspace: Option<&Path>) -> Result<V
         None => compile_active(&loaded.project)?,
     };
     let rendered = render_cut_sheet(&loaded.project, &args.dir, &sequence, args.width)?;
-    let path = checked_render_path(&args.dir, &args.out, workspace)?;
-    fs::write(&path, rendered.png).map_err(StoreError::from)?;
+    let path = write_render_png(&args.dir, &args.out, workspace, &rendered.png)?;
     Ok(
         json!({"path": path, "width": rendered.width, "height": rendered.height, "warnings": rendered.warnings}),
     )
@@ -841,17 +842,46 @@ fn op_names() -> Vec<&'static str> {
     ]
 }
 
+struct CheckedRenderPath {
+    target: PathBuf,
+    parent: PathBuf,
+    parent_identity: FileIdentity,
+}
+
+static RENDER_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_render_png(
+    project: &Path,
+    requested: &Path,
+    workspace: Option<&Path>,
+    png: &[u8],
+) -> Result<PathBuf, ApiError> {
+    let checked = checked_render_path(project, requested, workspace)?;
+    let parent = open_directory(&checked.parent)?;
+    let opened_parent_identity = file_identity(&parent, &checked.parent)?;
+    if opened_parent_identity != checked.parent_identity {
+        return Err(validation("render output parent changed during validation"));
+    }
+
+    let (mut pending, mut file) = create_render_temp(&checked.parent)?;
+    file.write_all(png).map_err(StoreError::from)?;
+    file.sync_all().map_err(StoreError::from)?;
+    if path_identity(&checked.parent)? != opened_parent_identity {
+        return Err(validation("render output parent changed before rename"));
+    }
+    if path_identity(pending.path())? != file_identity(&file, pending.path())? {
+        return Err(validation("render temporary file changed before rename"));
+    }
+    fs::rename(pending.path(), &checked.target).map_err(StoreError::from)?;
+    pending.persisted();
+    Ok(checked.target)
+}
+
 fn checked_render_path(
     project: &Path,
     requested: &Path,
     workspace: Option<&Path>,
-) -> Result<PathBuf, ApiError> {
-    if requested
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(validation("render output may not contain .. segments"));
-    }
+) -> Result<CheckedRenderPath, ApiError> {
     let current_dir = std::env::current_dir().map_err(StoreError::from)?;
     let relative_root = workspace.unwrap_or(&current_dir);
     let requested = if requested.is_absolute() {
@@ -885,12 +915,6 @@ fn checked_render_path(
     if !cache_is_real && requested.starts_with(project_input.join(".cache")) {
         return Err(validation("render output parent must not be a symlink"));
     }
-    if requested
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        return Err(validation("render output must not be a symlink"));
-    }
     validate_render_parent(
         &real_existing_parent,
         &project,
@@ -915,13 +939,160 @@ fn checked_render_path(
             "render output must not overwrite project.json, history/, or sources/",
         ));
     }
-    Ok(requested)
+    let file_name = requested
+        .components()
+        .next_back()
+        .and_then(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .ok_or_else(|| validation("render output must end with a file name"))?;
+    let target = real_parent.join(file_name);
+    Ok(CheckedRenderPath {
+        target,
+        parent_identity: path_identity(&real_parent)?,
+        parent: real_parent,
+    })
 }
 
 fn nearest_existing_ancestor(path: &Path) -> Result<&Path, ApiError> {
     path.ancestors()
         .find(|candidate| candidate.symlink_metadata().is_ok())
         .ok_or_else(|| validation("render output has no existing parent"))
+}
+
+fn refuse_project_ancestor(dir: &Path) -> Result<(), ApiError> {
+    let current_dir = std::env::current_dir().map_err(StoreError::from)?;
+    let requested = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        current_dir.join(dir)
+    };
+    let existing = nearest_existing_ancestor(&requested)?;
+    let real_existing = fs::canonicalize(existing).map_err(StoreError::from)?;
+    if let Some(project) = real_existing.ancestors().find(|ancestor| {
+        ancestor
+            .join("project.json")
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+    }) {
+        return Err(validation(format!(
+            "new project must not be inside existing project {}",
+            project.display()
+        )));
+    }
+    Ok(())
+}
+
+struct PendingRender {
+    path: Option<PathBuf>,
+}
+
+impl PendingRender {
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("pending render has a path")
+    }
+
+    fn persisted(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PendingRender {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn create_render_temp(parent: &Path) -> Result<(PendingRender, File), ApiError> {
+    loop {
+        let nonce = RENDER_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(
+            ".nb-storyboard-render-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => {
+                return Ok((PendingRender { path: Some(path) }, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(StoreError::from(error).into()),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn open_directory(path: &Path) -> Result<File, ApiError> {
+    File::open(path).map_err(|error| StoreError::from(error).into())
+}
+
+#[cfg(windows)]
+fn open_directory(path: &Path) -> Result<File, ApiError> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|error| StoreError::from(error).into())
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+fn identity(metadata: &fs::Metadata, _path: &Path) -> Result<FileIdentity, ApiError> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok(FileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileIdentity {
+    volume: Option<u32>,
+    index: Option<u64>,
+}
+
+#[cfg(windows)]
+fn identity(metadata: &fs::Metadata, _path: &Path) -> Result<FileIdentity, ApiError> {
+    use std::os::windows::fs::MetadataExt;
+
+    Ok(FileIdentity {
+        volume: metadata.volume_serial_number(),
+        index: metadata.file_index(),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FileIdentity(PathBuf);
+
+#[cfg(not(any(unix, windows)))]
+fn identity(_metadata: &fs::Metadata, path: &Path) -> Result<FileIdentity, ApiError> {
+    Ok(FileIdentity(
+        fs::canonicalize(path).map_err(StoreError::from)?,
+    ))
+}
+
+fn path_identity(path: &Path) -> Result<FileIdentity, ApiError> {
+    let metadata = fs::metadata(path).map_err(StoreError::from)?;
+    identity(&metadata, path)
+}
+
+fn file_identity(file: &File, path: &Path) -> Result<FileIdentity, ApiError> {
+    let metadata = file.metadata().map_err(StoreError::from)?;
+    identity(&metadata, path)
 }
 
 fn validate_render_parent(

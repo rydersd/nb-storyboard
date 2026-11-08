@@ -98,7 +98,7 @@ fn input_schema(name: &str) -> Value {
         "note" => schema_for_args::<NoteArgs>(name, true),
         "reply" => schema_for_args::<ReplyArgs>(name, true),
         "resolve" => schema_for_args::<ResolveArgs>(name, true),
-        "notes" => schema_for_args::<NotesArgs>(name, true),
+        "notes" => schema_for_args::<NotesArgs>(name, false),
         "schema" => schema_for_args::<SchemaArgs>(name, false),
         "apply" => serde_json::to_value(schemars::schema_for!(ApplyArgs))
             .expect("ApplyArgs schema must serialize"),
