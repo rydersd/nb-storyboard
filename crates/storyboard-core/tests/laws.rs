@@ -907,6 +907,15 @@ proptest! {
         let mut probe = generated_project(&left.replace(' ', "x"), false, 0);
         let right_footprints = apply(&mut probe, &second).expect("right edit").footprints;
         prop_assert!(disjoint(&left_footprints, &right_footprints));
+        let overlapping = Op::UpdateScene {
+            scene: "scene-1".into(),
+            patch: patch([("title", json!(right))]),
+        };
+        let mut probe = generated_project(&left.replace(' ', "x"), false, 0);
+        let overlapping_footprints = apply(&mut probe, &overlapping)
+            .expect("overlapping edit")
+            .footprints;
+        prop_assert!(!disjoint(&left_footprints, &overlapping_footprints));
 
         let mut left_then_right = generated_project(&left.replace(' ', "x"), false, 0);
         apply(&mut left_then_right, &first).expect("first edit");
