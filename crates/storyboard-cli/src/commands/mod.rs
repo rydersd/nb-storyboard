@@ -1,8 +1,6 @@
-use std::path::Path;
-
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use storyboard_core::{ClipSource, CutSource, Op, ShotSource};
-use storyboard_store::{history, import_source, open, scan_sources};
+use storyboard_store::{import_source, scan_sources};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
@@ -12,6 +10,9 @@ use crate::{
 
 pub fn run(command: Command) -> Result<Value, ApiError> {
     match command {
+        Command::Mcp(_) => Err(ops_api::validation(
+            "MCP must run through the stdio entry point",
+        )),
         Command::New(a) => ops_api::create_project(&a.dir, &a.title, a.fps, a.width, a.height),
         Command::AddScene(a) => write(
             &a.write,
@@ -30,44 +31,55 @@ pub fn run(command: Command) -> Result<Value, ApiError> {
                 index: a.index,
             },
         ),
-        Command::AddPanel(a) => add_panel(a),
-        Command::AddText(a) => add_layer(
-            a.write,
-            a.shot,
-            a.take,
-            a.panel,
-            a.at,
-            "text",
-            fields([
-                ("text", json!(a.text)),
-                ("x", json!(a.x)),
-                ("y", json!(a.y)),
-                ("width", json!(a.width)),
-                ("height", json!(a.height)),
-                ("font_size", json!(a.font_size)),
-                ("color", json!(a.color)),
-            ]),
-        ),
-        Command::AddImage(a) => add_layer(
-            a.write,
-            a.shot,
-            a.take,
-            a.panel,
-            a.at,
-            "image",
-            fields([
-                ("src", json!(normalize_source_path(&a.src)?)),
-                ("x", json!(a.x)),
-                ("y", json!(a.y)),
-                ("width", json!(a.width)),
-                ("height", json!(a.height)),
-                ("fit", json!(a.fit)),
-            ]),
-        ),
+        Command::AddPanel(a) => {
+            let op = ops_api::add_panel_op(
+                &a.write.dir,
+                a.shot,
+                a.take,
+                a.at.as_deref(),
+                a.id,
+                a.time,
+                a.index,
+            )?;
+            write(&a.write, op)
+        }
+        Command::AddText(a) => {
+            let op = ops_api::add_text_op(
+                &a.write.dir,
+                a.shot,
+                a.take,
+                a.panel,
+                a.at.as_deref(),
+                a.text,
+                a.x,
+                a.y,
+                a.width,
+                a.height,
+                a.font_size,
+                a.color,
+            )?;
+            write(&a.write, op)
+        }
+        Command::AddImage(a) => {
+            let op = ops_api::add_image_op(
+                &a.write.dir,
+                a.shot,
+                a.take,
+                a.panel,
+                a.at.as_deref(),
+                &a.src,
+                a.x,
+                a.y,
+                a.width,
+                a.height,
+                a.fit,
+            )?;
+            write(&a.write, op)
+        }
         Command::Import(a) => Ok(
             json!({"path": import_source(&a.dir, &a.source, &std::path::PathBuf::from("sources").join(a.destination))?}),
         ),
-        Command::Sources { dir } => Ok(json!({"sources": scan_sources(&dir)?})),
+        Command::Sources(a) => Ok(json!({"sources": scan_sources(&a.dir)?})),
         Command::MoveShot(a) => write(
             &a.write,
             Op::MoveShotBetweenScenes {
@@ -97,7 +109,7 @@ pub fn run(command: Command) -> Result<Value, ApiError> {
             &a.write,
             Op::UpdateCut {
                 cut: a.cut,
-                patch: fields([("name", json!(a.name))]),
+                patch: [("name".into(), json!(a.name))].into_iter().collect(),
             },
         ),
         Command::RemoveCut(a) => write(&a.write, Op::RemoveCut { cut: a.cut }),
@@ -131,29 +143,8 @@ pub fn run(command: Command) -> Result<Value, ApiError> {
             )
         }
         Command::UpdateClip(a) => {
-            let Some(take) = a.take else {
-                return Err(ops_api::validation("update-clip requires --take"));
-            };
-            let loaded = open(&a.write.dir)?;
-            let shot = loaded
-                .project
-                .cuts
-                .iter()
-                .find(|cut| cut.id == a.cut)
-                .and_then(|cut| cut.clips.iter().find(|clip| clip.id == a.clip))
-                .and_then(|clip| match &clip.source {
-                    ClipSource::Shot(source) => Some(source.shot.clone()),
-                    ClipSource::Cut(_) => None,
-                })
-                .ok_or_else(|| ops_api::validation("--take can only update a shot clip"))?;
-            write(
-                &a.write,
-                Op::UpdateClip {
-                    cut: a.cut,
-                    clip: a.clip,
-                    patch: fields([("source", json!({"shot": {"shot": shot, "take": take}}))]),
-                },
-            )
+            let op = ops_api::update_clip_take_op(&a.write.dir, a.cut, a.clip, a.take)?;
+            write(&a.write, op)
         }
         Command::RemoveClip(a) => write(
             &a.write,
@@ -162,7 +153,12 @@ pub fn run(command: Command) -> Result<Value, ApiError> {
                 clip: a.clip,
             },
         ),
-        Command::SetShot(a) => set_shot(a),
+        Command::SetShot(a) => {
+            let op = ops_api::set_shot_op(
+                a.shot, a.title, a.action, a.dialogue, a.speaker, a.camera, a.notes, a.duration,
+            )?;
+            write(&a.write, op)
+        }
         Command::SelectTake(a) => write(
             &a.write,
             Op::SelectTake {
@@ -170,14 +166,17 @@ pub fn run(command: Command) -> Result<Value, ApiError> {
                 take: a.take,
             },
         ),
-        Command::Trim(a) => trim(a),
+        Command::Trim(a) => {
+            let op = ops_api::trim_op(a.cut, a.clip, a.r#in, a.out, a.slot)?;
+            write(&a.write, op)
+        }
         Command::Undo(a) => ops_api::undo_ops(
             &a.write.dir,
             &a.write.base_version,
             ops_api::author(a.write.author)?,
             a.steps,
         ),
-        Command::History(a) => history_result(&a.dir, a.limit, a.full),
+        Command::History(a) => ops_api::history_result(&a.dir, a.limit, a.full),
         Command::Show(a) => ops_api::show(&a.dir, a.cut.as_deref()),
         Command::PanelImage(a) => ops_api::panel_image(a),
         Command::CutSheet(a) => ops_api::cut_sheet(a),
@@ -204,7 +203,9 @@ pub fn run(command: Command) -> Result<Value, ApiError> {
             },
         ),
         Command::Resolve(a) => write(&a.write, Op::ResolveSticky { sticky: a.sticky }),
-        Command::Notes(a) => notes(a),
+        Command::Notes(a) => {
+            ops_api::notes_result(&a.dir, a.kind, a.author, a.pin, a.resolved, a.unresolved)
+        }
         Command::Schema(a) => ops_api::schema(a.op.as_deref()),
     }
 }
@@ -219,182 +220,8 @@ fn write(write: &WriteArgs, op: Op) -> Result<Value, ApiError> {
     )
 }
 
-fn add_panel(args: AddPanelArgs) -> Result<Value, ApiError> {
-    let (shot, take) = match (args.at.as_deref(), args.shot, args.take) {
-        (Some(at), None, None) => {
-            let loaded = open(&args.write.dir)?;
-            let (shot, take, _) = ops_api::target(&loaded.project, None, None, None, Some(at))?;
-            (shot, take)
-        }
-        (Some(_), _, _) => {
-            return Err(ops_api::validation(
-                "--at cannot be combined with --shot or --take",
-            ));
-        }
-        (None, Some(shot), Some(take)) => (shot, take),
-        (None, _, _) => {
-            return Err(ops_api::validation(
-                "provide --shot and --take, or provide --at",
-            ));
-        }
-    };
-    write(
-        &args.write,
-        Op::AddPanel {
-            shot,
-            take,
-            id: args.id,
-            time: args.time,
-            index: args.index,
-        },
-    )
-}
-
-fn add_layer(
-    write_args: WriteArgs,
-    shot: Option<String>,
-    take: Option<String>,
-    panel: Option<String>,
-    at: Option<String>,
-    layer_type: &str,
-    fields: Map<String, Value>,
-) -> Result<Value, ApiError> {
-    let loaded = open(&write_args.dir)?;
-    let (shot, take, panel) = ops_api::target(&loaded.project, shot, take, panel, at.as_deref())?;
-    write(
-        &write_args,
-        Op::AddLayer {
-            shot,
-            take,
-            panel,
-            id: None,
-            layer_type: layer_type.into(),
-            fields,
-            index: None,
-        },
-    )
-}
-
-fn set_shot(args: SetShotArgs) -> Result<Value, ApiError> {
-    let mut patch = Map::new();
-    for (field, value) in [
-        ("title", args.title.map(Value::String)),
-        ("action", args.action.map(Value::String)),
-        ("dialogue", args.dialogue.map(Value::String)),
-        ("speaker", args.speaker.map(Value::String)),
-        ("camera", args.camera.map(Value::String)),
-        ("notes", args.notes.map(Value::String)),
-        ("duration", args.duration.map(|value| json!(value))),
-    ] {
-        if let Some(value) = value {
-            patch.insert(field.into(), value);
-        }
-    }
-    if patch.is_empty() {
-        return Err(ops_api::validation("set-shot requires at least one field"));
-    }
-    write(
-        &args.write,
-        Op::UpdateShot {
-            shot: args.shot,
-            patch,
-        },
-    )
-}
-
-fn trim(args: TrimArgs) -> Result<Value, ApiError> {
-    if args.r#in.is_none() && args.out.is_none() && args.slot.is_none() {
-        return Err(ops_api::validation("trim requires --in, --out, or --slot"));
-    }
-    let mut patch = Map::new();
-    if let Some(value) = args.r#in {
-        patch.insert("in".into(), json!(value));
-    }
-    if let Some(value) = args.out {
-        patch.insert("out".into(), json!(value));
-    }
-    if let Some(value) = args.slot {
-        patch.insert("slot".into(), json!(value));
-    }
-    write(
-        &args.write,
-        Op::UpdateClip {
-            cut: args.cut,
-            clip: args.clip,
-            patch,
-        },
-    )
-}
-
-fn fields<const N: usize>(values: [(&str, Value); N]) -> Map<String, Value> {
-    values
-        .into_iter()
-        .map(|(key, value)| (key.into(), value))
-        .collect()
-}
-
-fn normalize_source_path(src: &str) -> Result<String, ApiError> {
-    let stripped = src.strip_prefix("sources/").unwrap_or(src);
-    if stripped.is_empty() {
-        return Err(ops_api::validation("--src must name a file below sources/"));
-    }
-    Ok(format!("sources/{stripped}"))
-}
-
 fn now() -> Result<String, ApiError> {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|error| ops_api::validation(error.to_string()))
-}
-
-fn history_result(dir: &Path, limit: usize, full: bool) -> Result<Value, ApiError> {
-    let records = history(dir, limit)?;
-    if full {
-        Ok(json!({"history": records}))
-    } else {
-        Ok(
-            json!({"history": records.iter().map(storyboard_store::CommitSummary::from).collect::<Vec<_>>()}),
-        )
-    }
-}
-
-fn notes(args: NotesArgs) -> Result<Value, ApiError> {
-    if args.resolved && args.unresolved {
-        return Err(ops_api::validation(
-            "--resolved conflicts with --unresolved",
-        ));
-    }
-    if let Some(kind) = args.kind.as_deref()
-        && !["note", "todo", "question"].contains(&kind)
-    {
-        return Err(ops_api::options(
-            "kind must be note, todo, or question",
-            ["note", "todo", "question"],
-        ));
-    }
-    let loaded = open(&args.dir)?;
-    let author = args
-        .author
-        .map(|value| ops_api::author(Some(value)))
-        .transpose()?;
-    let pin = args
-        .pin
-        .map(|value| ops_api::parse_pin(&value))
-        .transpose()?;
-    let notes: Vec<_> = loaded
-        .project
-        .stickies
-        .into_iter()
-        .filter(|sticky| sticky.reply_to.is_none())
-        .filter(|sticky| args.kind.as_deref().is_none_or(|kind| sticky.kind == kind))
-        .filter(|sticky| {
-            author
-                .as_ref()
-                .is_none_or(|author| sticky.author == *author)
-        })
-        .filter(|sticky| pin.as_ref().is_none_or(|pin| sticky.pin == *pin))
-        .filter(|sticky| !args.resolved || sticky.resolved)
-        .filter(|sticky| !args.unresolved || !sticky.resolved)
-        .collect();
-    Ok(json!({"version": loaded.version, "notes": notes}))
 }

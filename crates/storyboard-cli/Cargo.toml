@@ -16,6 +16,7 @@ default = ["render"]
 render = ["storyboard-store/render", "storyboard-core/render"]
 
 [dependencies]
+base64 = "0.23.0"
 clap.workspace = true
 schemars.workspace = true
 serde.workspace = true
