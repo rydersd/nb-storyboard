@@ -106,7 +106,7 @@ command = "/absolute/path/to/storyboard-aarch64-apple-darwin/storyboard"
 args = ["mcp", "/absolute/path/to/storyboard-workspace"]
 ```
 
-Both clients can read with `show`, `notes`, `history`, and `schema`; writes use the `base_version` returned by the previous read or write. Stickies are the shared note channel. The walkthrough's MCP evidence exercises the server directly over stdio, but no real Claude Code or Codex registration has run.
+Both clients can read with `show`, `describe` (a panel's layers, text and timing), `notes`, `history`, and `schema`; writes use the `base_version` returned by the previous read or write. Stickies are the shared note channel. The walkthrough's MCP evidence exercises the server directly over stdio, but no real Claude Code or Codex registration has run.
 
 Law 7, Honest authorship, is enforced at the MCP boundary: an MCP client can create stickies only under its own client identity. The local CLI deliberately trusts the explicit `--author` value (or `NB_AUTHOR`), because the person invoking a local process controls that identity.
 

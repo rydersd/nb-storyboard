@@ -255,7 +255,7 @@ fn commit_locked(
     let bytes = serialize_project(&candidate).map_err(CommitError::Store)?;
     let summary = note
         .clone()
-        .unwrap_or_else(|| summary_for(&ops, &intervening));
+        .unwrap_or_else(|| summary_for(&ops, &intervening, &project));
     let record = CommitRecord {
         version: version_of(&bytes),
         parent: current_version,
@@ -695,21 +695,34 @@ fn now() -> String {
         .expect("UTC timestamps format as RFC 3339")
 }
 
-fn summary_for(ops: &[Op], intervening: &[CommitRecord]) -> String {
+fn summary_for(ops: &[Op], intervening: &[CommitRecord], before: &Project) -> String {
+    let resolved = |sticky: &str| {
+        before
+            .stickies
+            .iter()
+            .any(|note| note.id == sticky && note.resolved)
+    };
     let prefix = if intervening.is_empty() {
         ""
     } else {
         "rebased "
     };
-    let detail = ops.iter().map(op_summary).collect::<Vec<_>>().join("; ");
+    let detail = ops
+        .iter()
+        .map(|op| op_summary(op, &resolved))
+        .collect::<Vec<_>>()
+        .join("; ");
     format!("{prefix}{detail}")
 }
 
-fn op_summary(op: &Op) -> String {
+fn op_summary(op: &Op, resolved: &dyn Fn(&str) -> bool) -> String {
     match op {
         Op::Batch { ops } => format!(
             "batch ({})",
-            ops.iter().map(op_summary).collect::<Vec<_>>().join("; ")
+            ops.iter()
+                .map(|op| op_summary(op, resolved))
+                .collect::<Vec<_>>()
+                .join("; ")
         ),
         Op::AddScene { .. } => "add-scene".into(),
         Op::RemoveScene { scene } => format!("remove-scene {scene}"),
@@ -717,7 +730,7 @@ fn op_summary(op: &Op) -> String {
         Op::UpdateScene { scene, .. } => format!("update-scene {scene}"),
         Op::AddShot { scene, .. } => format!("add-shot to {scene}"),
         Op::RemoveShot { shot } => format!("remove-shot {shot}"),
-        Op::MoveShot { shot, index } => format!("move-shot {shot} to {index}"),
+        Op::MoveShot { shot, index } => format!("reorder-shot {shot} to {index}"),
         Op::UpdateShot { shot, .. } => format!("update-shot {shot}"),
         Op::AddTake { shot, .. } => format!("add-take to {shot}"),
         Op::RemoveTake { shot, take } => format!("remove-take {shot}/{take}"),
@@ -789,7 +802,7 @@ fn op_summary(op: &Op) -> String {
             None => "clear-active-cut".into(),
         },
         Op::MoveShotBetweenScenes { shot, scene, index } => {
-            format!("move-shot {shot} to {scene} at {index}")
+            format!("move-shot-to-scene {shot} to {scene} at {index}")
         }
         Op::AddRef {
             target, reference, ..
@@ -798,7 +811,10 @@ fn op_summary(op: &Op) -> String {
             format!("remove-ref {reference} from {}", ref_target_summary(target))
         }
         Op::ResolveSticky { sticky } => format!("resolve {sticky}"),
-        Op::ReplySticky { sticky, .. } => format!("reply to {sticky}; reopen thread"),
+        Op::ReplySticky { sticky, .. } if resolved(sticky) => {
+            format!("reply to {sticky}; reopen thread")
+        }
+        Op::ReplySticky { sticky, .. } => format!("reply to {sticky}"),
         Op::MoveNode { node, position } => match position {
             Some(_) => format!("move-node {node}"),
             None => format!("clear-node-position {node}"),
@@ -1014,17 +1030,24 @@ mod summary_tests {
             author: Author::Human,
             created: "2026-11-07T00:00:00Z".into(),
         };
-        assert_eq!(op_summary(&reply), "reply to sticky-1");
+        assert_eq!(op_summary(&reply, &|_| false), "reply to sticky-1");
+        assert_eq!(
+            op_summary(&reply, &|sticky| sticky == "sticky-1"),
+            "reply to sticky-1; reopen thread"
+        );
         let across = Op::MoveShotBetweenScenes {
             shot: "shot-1".into(),
             scene: "scene-2".into(),
             index: 0,
         };
-        assert_eq!(op_summary(&across), "move-shot-to-scene shot-1 to scene-2 at 0");
+        assert_eq!(
+            op_summary(&across, &|_| false),
+            "move-shot-to-scene shot-1 to scene-2 at 0"
+        );
         let within = Op::MoveShot {
             shot: "shot-1".into(),
             index: 2,
         };
-        assert_eq!(op_summary(&within), "reorder-shot shot-1 to 2");
+        assert_eq!(op_summary(&within, &|_| false), "reorder-shot shot-1 to 2");
     }
 }
