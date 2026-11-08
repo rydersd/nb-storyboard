@@ -1,0 +1,44 @@
+/* Reset, focus, the app column, buttons, and the containers panels mount into. */
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--canvas); color: var(--text); }
+body { font: var(--fs-m)/1.4 var(--sans); -webkit-font-smoothing: antialiased; overflow: hidden; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+[hidden] { display: none !important; }
+.mono, .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--select); outline-offset: 2px; }
+
+.app { display: flex; flex-direction: column; height: 100vh; }
+.app > .toolbar { flex: none; height: 40px; }
+.app > .main { flex: 1 1 auto; }
+.app > .statusbar { flex: none; height: 24px; }
+
+/* ---------------------------------------------------------------- buttons */
+.btn {
+  height: 26px; padding: 0 10px; border-radius: var(--r-node); background: var(--surface-2); border: 1px solid var(--border);
+  white-space: nowrap; display: inline-flex; align-items: center; gap: 6px;
+}
+.btn:hover { border-color: var(--border-strong); }
+.btn.primary { background: var(--select); color: #161616; border-color: var(--select); font-weight: 600; }
+.btn.small { height: 22px; padding: 0 8px; font-size: var(--fs-s); }
+.btn:disabled { opacity: 0.45; cursor: default; }
+.icon-button {
+  width: 22px; height: 22px; border-radius: var(--r-node); border: 1px solid var(--border); background: transparent;
+  display: inline-grid; place-items: center; color: var(--text-dim); padding: 0; flex: none;
+}
+.icon-button:hover { color: var(--text); border-color: var(--border-strong); }
+.icon-button svg { width: 12px; height: 12px; }
+.link-button { background: none; border: 0; padding: 0; color: var(--text-dim); text-decoration: underline; text-underline-offset: 2px; font-size: var(--fs-s); }
+.link-button:hover { color: var(--text); }
+
+
+/* panels and inspector sections mount into slots that take no space of their own */
+.slot, .section-slot { display: contents; }
+.panel-error {
+  margin: 8px; padding: 6px 10px; border-left: 3px solid var(--status-changes); background: rgba(224, 100, 90, 0.12);
+  color: var(--text); font-size: var(--fs-s); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.badge-error { color: var(--status-changes); font-weight: 600; }

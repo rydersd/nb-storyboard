@@ -199,8 +199,9 @@ fn serve_page_and_assets_are_embedded() {
     let served = serve();
     for (path, kind) in [
         ("/", "text/html"),
-        ("/app.js", "text/javascript"),
-        ("/app.css", "text/css"),
+        ("/js/main.js", "text/javascript"),
+        ("/js/core/registry.js", "text/javascript"),
+        ("/css/tokens.css", "text/css"),
     ] {
         let (status, headers, body) = request(served.port, "GET", path, &[], None);
         assert_eq!(status, 200, "{path}");

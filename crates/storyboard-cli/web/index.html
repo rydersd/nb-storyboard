@@ -6,80 +6,31 @@
 <meta name="color-scheme" content="dark">
 <title>Storyboard</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/css/tokens.css">
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/toolbar.css">
+<link rel="stylesheet" href="/css/graph.css">
+<link rel="stylesheet" href="/css/stickies.css">
+<link rel="stylesheet" href="/css/inspector.css">
+<link rel="stylesheet" href="/css/status.css">
+<link rel="stylesheet" href="/css/popover.css">
+<link rel="stylesheet" href="/css/switcher.css">
+<link rel="stylesheet" href="/css/keymap.css">
+<link rel="stylesheet" href="/css/overrides.css">
 </head>
 <body>
+<!-- Regions are fixed; js/main.js mounts the registered panels into them (js/core/registry.js). -->
 <div id="app" class="app">
-  <header class="toolbar" role="toolbar" aria-label="Project">
-    <button id="project-button" class="tb-button project-button" aria-haspopup="dialog" aria-expanded="false" title="Switch project (Cmd/Ctrl+O)">
-      <span id="project-title" class="project-title">Storyboard</span>
-      <span id="project-spinner" class="spinner" hidden></span>
-      <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
-    </button>
-    <button id="path-button" class="tb-button" aria-haspopup="menu" aria-expanded="false" title="Choose which path to view" hidden>
-      <span class="tb-label">Path</span> <span id="path-name">Story order</span>
-      <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
-    </button>
-    <div class="tb-spacer"></div>
-    <button id="add-shot-button" class="tb-button" title="Add shot (A)" hidden>
-      <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2v8M2 6h8" stroke="currentColor" stroke-width="1.5"/></svg> Shot
-    </button>
-    <button id="add-note-button" class="tb-button" title="New sticky (N)" hidden>
-      <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2v8M2 6h8" stroke="currentColor" stroke-width="1.5"/></svg> Note
-    </button>
-    <span id="conn-pill" class="conn-pill" data-state="connecting" role="status" aria-live="polite">Connecting</span>
-  </header>
-
-  <div id="offline-banner" class="offline-banner" role="alert" hidden>Lost connection to storyboard. Edits are paused.</div>
-
+  <header class="toolbar" role="toolbar" aria-label="Project" data-region="toolbar"></header>
+  <div class="slot" data-region="banner"></div>
   <main class="main">
-    <section id="graph" class="graph" tabindex="0" aria-label="Shot graph">
-      <div id="world" class="world">
-        <div id="frames-layer" class="layer"></div>
-        <svg id="wires" class="wires" width="1" height="1" aria-hidden="true">
-          <defs>
-            <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
-              <path d="M0 0.5L8 4L0 7.5z" class="arrow-head"/>
-            </marker>
-            <marker id="arrow-cut" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
-              <path d="M0 0.5L8 4L0 7.5z" class="arrow-head-cut"/>
-            </marker>
-          </defs>
-          <g id="story-wires"></g>
-          <g id="cut-wires"></g>
-        </svg>
-        <div id="nodes-layer" class="layer"></div>
-        <div id="stickies-layer" class="layer"></div>
-        <svg class="wires" width="1" height="1" aria-hidden="true">
-          <g id="drop-marker" class="drop-marker" hidden>
-            <line id="drop-gap" class="drop-gap"/>
-            <line id="drop-cap-a" class="drop-cap"/>
-            <line id="drop-cap-b" class="drop-cap"/>
-          </g>
-        </svg>
-      </div>
-      <div id="marquee" class="marquee" hidden></div>
-      <div id="drag-chip" class="drag-chip" hidden></div>
-      <div id="graph-empty" class="graph-empty" hidden></div>
-      <div id="review" class="review" hidden role="dialog" aria-label="Panel review">
-        <img id="review-img" alt="">
-        <div id="review-caption" class="review-caption"></div>
-      </div>
-    </section>
+    <section id="graph" class="graph" tabindex="0" aria-label="Shot graph" data-region="graph"></section>
     <div id="inspector-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize inspector" tabindex="0"></div>
-    <aside id="inspector" class="inspector" aria-label="Inspector"></aside>
+    <aside id="inspector" class="inspector" aria-label="Inspector" data-region="inspector"></aside>
   </main>
-
-  <footer class="statusbar">
-    <button id="status-left" class="status-left" type="button"></button>
-    <span id="status-hint" class="status-hint"></span>
-    <span id="status-zoom" class="status-zoom">100%</span>
-    <button id="keys-button" class="icon-button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
-  </footer>
-
-  <div id="toasts" class="toasts" aria-live="polite"></div>
-  <div id="popover-root"></div>
+  <footer class="statusbar" data-region="status"></footer>
+  <div class="slot" data-region="overlay"></div>
 </div>
-<script type="module" src="/app.js"></script>
+<script type="module" src="/js/main.js"></script>
 </body>
 </html>
