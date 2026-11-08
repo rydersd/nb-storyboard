@@ -1168,6 +1168,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "notify",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",
