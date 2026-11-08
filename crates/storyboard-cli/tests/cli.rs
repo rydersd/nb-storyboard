@@ -1,7 +1,10 @@
-use std::process::Command;
+use std::{fs, path::Path, process::Command};
 
 use assert_cmd::prelude::*;
+use clap::{Command as ClapCommand, CommandFactory};
+use image::{ImageBuffer, Rgba};
 use serde_json::Value;
+use storyboard_cli::args::Cli;
 use tempfile::TempDir;
 
 fn storyboard() -> Command {
@@ -18,6 +21,16 @@ fn json(command: &mut Command) -> Value {
     serde_json::from_slice(&output.stdout).expect("JSON output")
 }
 
+fn error(command: &mut Command) -> Value {
+    let output = command.output().expect("run storyboard");
+    assert!(
+        !output.status.success(),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    serde_json::from_slice(&output.stderr).expect("JSON error")
+}
+
 fn new_project() -> (TempDir, std::path::PathBuf, String) {
     let workspace = TempDir::new().expect("temporary workspace");
     let dir = workspace.path().join("story");
@@ -31,67 +44,211 @@ fn new_project() -> (TempDir, std::path::PathBuf, String) {
     (workspace, dir, version)
 }
 
-fn write(dir: &std::path::Path, version: &str, args: &[&str]) -> String {
+fn write(dir: &Path, version: &str, args: &[&str]) -> Value {
     let mut command = storyboard();
     command
         .args(args)
         .arg(dir)
         .args(["--base-version", version, "--author", "human"]);
-    json(&mut command)["version"]
+    json(&mut command)
+}
+
+fn write_version(dir: &Path, version: &str, args: &[&str]) -> String {
+    write(dir, version, args)["version"]
         .as_str()
         .expect("updated version")
         .to_owned()
 }
 
+fn add_opening_shot(dir: &Path, version: &str) -> String {
+    let version = write_version(dir, version, &["add-scene", "--title", "Opening"]);
+    write_version(
+        dir,
+        &version,
+        &["add-shot", "--scene", "scene-1", "--title", "Arrival"],
+    )
+}
+
+fn write_png(path: &Path) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("image parent");
+    }
+    ImageBuffer::<Rgba<u8>, _>::from_pixel(2, 2, Rgba([255, 0, 0, 255]))
+        .save(path)
+        .expect("source PNG");
+}
+
+fn assert_png(path: &Path) {
+    let bytes = fs::read(path).expect("PNG output");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+}
+
 #[test]
 fn cli_walkthrough_builds_four_shots_without_json() {
-    let (_workspace, dir, mut version) = new_project();
-    version = write(&dir, &version, &["add-scene", "--title", "Opening"]);
+    let (workspace, dir, mut version) = new_project();
+    let added_scene = write(&dir, &version, &["add-scene", "--title", "Opening"]);
+    assert_eq!(added_scene["ids"]["scene"], "scene-1");
+    version = added_scene["version"].as_str().expect("version").into();
     for title in ["Arrival", "Question", "Decision", "Exit"] {
-        version = write(
+        version = write_version(
             &dir,
             &version,
             &["add-shot", "--scene", "scene-1", "--title", title],
         );
     }
-
-    let shown = json(storyboard().args(["show", dir.to_str().expect("UTF-8 path")]));
-    assert_eq!(shown["shots"].as_array().expect("shots").len(), 4);
-    assert_eq!(shown["shots"][0]["title"], "Arrival");
+    version = write_version(
+        &dir,
+        &version,
+        &[
+            "add-panel",
+            "--shot",
+            "shot-1",
+            "--take",
+            "take-1",
+            "--time",
+            "1",
+        ],
+    );
+    version = write_version(
+        &dir,
+        &version,
+        &[
+            "add-text",
+            "--shot",
+            "shot-1",
+            "--take",
+            "take-1",
+            "--panel",
+            "panel-2",
+            "--text",
+            "A red door",
+        ],
+    );
+    let source = workspace.path().join("red.png");
+    write_png(&source);
+    json(storyboard().args([
+        "import",
+        dir.to_str().expect("UTF-8 path"),
+        source.to_str().expect("UTF-8 path"),
+        "--destination",
+        "art/red.png",
+    ]));
+    version = write_version(
+        &dir,
+        &version,
+        &[
+            "add-image",
+            "--shot",
+            "shot-1",
+            "--take",
+            "take-1",
+            "--panel",
+            "panel-2",
+            "--src",
+            "art/red.png",
+        ],
+    );
+    let panel_out = workspace.path().join("panel.png");
+    let sheet_out = workspace.path().join("sheet.png");
+    json(storyboard().args([
+        "panel-image",
+        dir.to_str().expect("UTF-8 path"),
+        "--at",
+        "1",
+        "--mode",
+        "board",
+        "--out",
+        panel_out.to_str().expect("UTF-8 path"),
+    ]));
+    json(storyboard().args([
+        "cut-sheet",
+        dir.to_str().expect("UTF-8 path"),
+        "--out",
+        sheet_out.to_str().expect("UTF-8 path"),
+    ]));
+    assert_png(&panel_out);
+    assert_png(&sheet_out);
+    assert!(version.len() > 10);
 }
 
 #[test]
-fn cli_write_requires_author_or_nb_author() {
+fn cli_render_refuses_project_json_output() {
     let (_workspace, dir, version) = new_project();
-    storyboard()
-        .args([
-            "add-scene",
-            dir.to_str().expect("UTF-8 path"),
-            "--base-version",
-            &version,
-            "--title",
-            "Opening",
-        ])
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains("\"hint\""));
-
-    let mut command = storyboard();
-    command.env("NB_AUTHOR", "human").args([
-        "add-scene",
+    let version = add_opening_shot(&dir, &version);
+    let project = dir.join("project.json");
+    let result = error(storyboard().args([
+        "panel-image",
         dir.to_str().expect("UTF-8 path"),
-        "--base-version",
-        &version,
-        "--title",
-        "Opening",
-    ]);
-    assert!(json(&mut command)["version"].is_string());
+        "--at",
+        "1",
+        "--out",
+        project.to_str().expect("UTF-8 path"),
+    ]));
+    assert_eq!(result["error"]["kind"], "validation");
+    assert!(
+        fs::read_to_string(&project)
+            .expect("project remains readable")
+            .contains("nb-storyboard/v1")
+    );
+    assert!(version.len() > 10);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_render_refuses_symlinked_cache() {
+    use std::os::unix::fs::symlink;
+    let (workspace, dir, version) = new_project();
+    let _version = add_opening_shot(&dir, &version);
+    fs::remove_dir(dir.join(".cache")).expect("remove owned empty cache");
+    let outside = workspace.path().join("outside");
+    fs::create_dir(&outside).expect("outside directory");
+    symlink(&outside, dir.join(".cache")).expect("cache symlink");
+    let result = error(storyboard().args([
+        "panel-image",
+        dir.to_str().expect("UTF-8 path"),
+        "--at",
+        "1",
+    ]));
+    assert_eq!(result["error"]["kind"], "validation");
+    assert!(
+        fs::read_dir(outside)
+            .expect("outside remains empty")
+            .next()
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_render_refuses_parent_segments_after_a_symlink() {
+    use std::os::unix::fs::symlink;
+    let (_workspace, dir, version) = new_project();
+    let _version = add_opening_shot(&dir, &version);
+    let cache = dir.join(".cache");
+    let real = dir.join("real-cache");
+    fs::rename(&cache, &real).expect("move cache");
+    symlink(&real, &cache).expect("cache symlink");
+    let out = cache.join("..").join("project.json");
+    let result = error(storyboard().args([
+        "panel-image",
+        dir.to_str().expect("UTF-8 path"),
+        "--at",
+        "1",
+        "--out",
+        out.to_str().expect("UTF-8 path"),
+    ]));
+    assert_eq!(result["error"]["kind"], "validation");
+    assert!(
+        fs::read_to_string(dir.join("project.json"))
+            .expect("project remains readable")
+            .contains("nb-storyboard/v1")
+    );
 }
 
 #[test]
 fn cli_undo_reverts_a_write() {
     let (_workspace, dir, version) = new_project();
-    let version = write(&dir, &version, &["add-scene", "--title", "Opening"]);
+    let version = add_opening_shot(&dir, &version);
     let undone = json(storyboard().args([
         "undo",
         dir.to_str().expect("UTF-8 path"),
@@ -101,39 +258,276 @@ fn cli_undo_reverts_a_write() {
         "human",
     ]));
     assert!(undone["version"].is_string());
+    let shown = json(storyboard().args(["show", dir.to_str().expect("UTF-8 path")]));
+    assert!(shown["shots"].as_array().expect("shots").is_empty());
+}
+
+#[test]
+fn cli_pretty_show_is_a_readable_table() {
+    let (_workspace, dir, version) = new_project();
+    let _version = add_opening_shot(&dir, &version);
+    let output = storyboard()
+        .args(["--pretty", "show", dir.to_str().expect("UTF-8 path")])
+        .output()
+        .expect("show");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).expect("UTF-8 output");
+    assert!(text.contains("SCENES"));
+    assert!(text.contains("Opening"));
+    assert!(text.contains("Arrival"));
+    assert!(!text.trim_start().starts_with('{'));
+}
+
+#[test]
+fn cli_schema_prints_op_shapes() {
+    let all = json(storyboard().args(["schema"]));
+    assert!(all["ops"]["oneOf"].as_array().expect("op variants").len() > 10);
+    let one = json(storyboard().args(["schema", "add_shot"]));
+    assert!(one["op"]["properties"].is_object() || one["op"]["$ref"].is_string());
+}
+
+#[test]
+fn cli_every_flag_has_help() {
+    fn walk(command: &ClapCommand) {
+        for argument in command.get_arguments() {
+            assert!(
+                argument.get_help().is_some(),
+                "{} argument {:?} lacks help",
+                command.get_name(),
+                argument.get_id()
+            );
+        }
+        for subcommand in command.get_subcommands() {
+            walk(subcommand);
+        }
+    }
+    walk(&Cli::command());
+}
+
+#[test]
+fn cli_add_image_accepts_paths_relative_to_sources() {
+    let (_workspace, dir, version) = new_project();
+    let mut version = add_opening_shot(&dir, &version);
+    write_png(&dir.join("sources/art/red.png"));
+    version = write_version(
+        &dir,
+        &version,
+        &["add-image", "--at", "1", "--src", "art/red.png"],
+    );
+    let rendered = json(
+        storyboard().args([
+            "panel-image",
+            dir.to_str().expect("UTF-8 path"),
+            "--at",
+            "1",
+            "--out",
+            dir.join(".cache/relative.png")
+                .to_str()
+                .expect("UTF-8 path"),
+        ]),
+    );
     assert!(
-        json(storyboard().args(["show", dir.to_str().expect("UTF-8 path")]))["shots"]
+        rendered["warnings"]
             .as_array()
-            .expect("shots")
+            .expect("warnings")
             .is_empty()
+    );
+    let _version = write_version(
+        &dir,
+        &version,
+        &["add-image", "--at", "1", "--src", "sources/art/red.png"],
     );
 }
 
 #[test]
-fn cli_schema_and_errors_are_actionable() {
-    let schema = json(storyboard().args(["schema"]));
-    assert!(
-        schema["ops"]
-            .as_array()
-            .expect("ops")
-            .iter()
-            .any(|op| op == "add_scene")
+fn cli_trim_and_select_take_succeed() {
+    let (_workspace, dir, version) = new_project();
+    let mut version = add_opening_shot(&dir, &version);
+    version = write_version(
+        &dir,
+        &version,
+        &["add-take", "--shot", "shot-1", "--name", "Alt"],
     );
-    assert!(schema["layers"].get("text").is_some());
+    version = write_version(
+        &dir,
+        &version,
+        &["select-take", "--shot", "shot-1", "--take", "take-2"],
+    );
+    version = write_version(&dir, &version, &["add-cut", "--name", "Trailer"]);
+    version = write_version(
+        &dir,
+        &version,
+        &["add-clip", "--cut", "cut-1", "--shot", "shot-1"],
+    );
+    let result = write(
+        &dir,
+        &version,
+        &[
+            "trim", "--cut", "cut-1", "--clip", "clip-1", "--in", "1", "--out", "10",
+        ],
+    );
+    assert_eq!(
+        result["version"].as_str().map(str::len).unwrap_or_default(),
+        64
+    );
+}
 
+#[test]
+fn cli_set_shot_story_text_shows_in_caption() {
+    let (workspace, dir, version) = new_project();
+    let version = add_opening_shot(&dir, &version);
+    let version = write_version(
+        &dir,
+        &version,
+        &[
+            "set-shot",
+            "--shot",
+            "shot-1",
+            "--action",
+            "Mara opens the door",
+            "--dialogue",
+            "Hello",
+            "--duration",
+            "2.5",
+            "--notes",
+            "Keep it quiet",
+        ],
+    );
+    let out = workspace.path().join("caption.png");
+    json(storyboard().args([
+        "panel-image",
+        dir.to_str().expect("UTF-8 path"),
+        "--at",
+        "1",
+        "--mode",
+        "board",
+        "--out",
+        out.to_str().expect("UTF-8 path"),
+    ]));
+    assert_png(&out);
+    assert_eq!(version.len(), 64);
+}
+
+#[test]
+fn cli_import_sources_notes_reply_resolve_move_shot_and_history_succeed() {
+    let (workspace, dir, version) = new_project();
+    let mut version = write_version(&dir, &version, &["add-scene", "--title", "Opening"]);
+    version = write_version(&dir, &version, &["add-scene", "--title", "Ending"]);
+    version = write_version(
+        &dir,
+        &version,
+        &["add-shot", "--scene", "scene-1", "--title", "Arrival"],
+    );
+    version = write_version(
+        &dir,
+        &version,
+        &[
+            "move-shot",
+            "--shot",
+            "shot-1",
+            "--scene",
+            "scene-2",
+            "--index",
+            "0",
+        ],
+    );
+    let source = workspace.path().join("source.png");
+    write_png(&source);
+    let imported = json(storyboard().args([
+        "import",
+        dir.to_str().expect("UTF-8 path"),
+        source.to_str().expect("UTF-8 path"),
+        "--destination",
+        "art/red.png",
+    ]));
+    assert_eq!(imported["path"], "sources/art/red.png");
+    assert_eq!(
+        json(storyboard().args(["sources", dir.to_str().expect("UTF-8 path")]))["sources"]
+            .as_array()
+            .expect("sources")
+            .len(),
+        1
+    );
+    let noted = write(
+        &dir,
+        &version,
+        &["note", "--text", "Check doorway", "--pin", "shot:shot-1"],
+    );
+    version = noted["version"].as_str().expect("version").into();
+    let sticky = noted["ids"]["sticky"].as_str().expect("sticky").to_owned();
+    version = write_version(
+        &dir,
+        &version,
+        &["reply", "--sticky", &sticky, "--text", "Will do"],
+    );
+    version = write_version(&dir, &version, &["resolve", "--sticky", &sticky]);
+    assert_eq!(json(storyboard().args(["notes", dir.to_str().expect("UTF-8 path"), "--resolved"]))["notes"].as_array().expect("notes").len(), 1);
+    assert!(
+        !json(storyboard().args(["history", dir.to_str().expect("UTF-8 path")]))["history"]
+            .as_array()
+            .expect("history")
+            .is_empty()
+    );
+    assert_eq!(version.len(), 64);
+}
+
+#[test]
+fn cli_write_results_include_new_ids_and_version() {
+    let (_workspace, dir, version) = new_project();
+    let result = write(&dir, &version, &["add-scene", "--title", "Opening"]);
+    assert_eq!(result["ids"]["scene"], "scene-1");
+    assert_eq!(result["version"].as_str().map(str::len), Some(64));
+}
+
+#[test]
+fn cli_actionable_errors_list_valid_choices() {
+    let (_workspace, dir, version) = new_project();
+    let _version = add_opening_shot(&dir, &version);
+    let invalid_kind = error(storyboard().args([
+        "notes",
+        dir.to_str().expect("UTF-8 path"),
+        "--kind",
+        "bogus",
+    ]));
+    assert_eq!(
+        invalid_kind["error"]["valid"],
+        serde_json::json!(["note", "todo", "question"])
+    );
+    let invalid_pin = error(storyboard().args([
+        "note",
+        dir.to_str().expect("UTF-8 path"),
+        "--base-version",
+        &version,
+        "--author",
+        "human",
+        "--text",
+        "x",
+        "--pin",
+        "bogus",
+    ]));
+    assert!(
+        invalid_pin["error"]["valid"]
+            .as_array()
+            .expect("pin forms")
+            .contains(&Value::String("panel:H/T/P".into()))
+    );
+    let invalid_cut =
+        error(storyboard().args(["show", dir.to_str().expect("UTF-8 path"), "--cut", "nope"]));
+    assert!(invalid_cut["error"]["valid"].is_array());
+}
+
+#[test]
+fn cli_write_requires_author_or_nb_author() {
     let (_workspace, dir, version) = new_project();
     storyboard()
+        .env_remove("NB_AUTHOR")
         .args([
-            "select-take",
+            "add-scene",
             dir.to_str().expect("UTF-8 path"),
             "--base-version",
             &version,
-            "--author",
-            "human",
-            "--shot",
-            "missing",
-            "--take",
-            "missing",
+            "--title",
+            "Opening",
         ])
         .assert()
         .failure()
