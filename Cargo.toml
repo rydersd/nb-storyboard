@@ -28,3 +28,10 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 svgtypes = "0.16.2"
 proptest = "1.12.0"
 uuid = { version = "1.21.0", features = ["v4"] }
+
+# Rendering tests draw real 8192 px frames; an unoptimised rasteriser makes them slow.
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3

@@ -22,9 +22,11 @@ use crate::{Compiled, Layer, Panel, Project, Shot, Take, parse_color};
 const MAX_CANVAS_PIXELS: u64 = 64_000_000;
 // Dense paths keep every prepared vertex and segment, but rasterize through a bounded
 // intermediate so pathological self-crossing paths cannot monopolize the renderer.
-const MAX_DENSE_STROKE_RASTER_EDGE: f32 = 16.0;
 const MAX_STROKE_PATH_CHUNK_POINTS: usize = 512;
 const MIN_STROKE_PATH_POINTS: usize = 50_000;
+/// Total stroke ink (length x width, in output pixels) a panel may paint, as a multiple of its
+/// pixel area. Enough to cover the canvas several times; bounds pathological zigzag strokes.
+const STROKE_INK_AREA_MULTIPLE: f64 = 4.0;
 const STROKE_POINTS_PER_OUTPUT_EDGE_PIXEL: usize = 64;
 const FONT: &[u8] = include_bytes!("NotoSans-Variable.ttf");
 const _: &[u8] = include_bytes!("OFL.txt");
@@ -512,7 +514,6 @@ fn render_one(
     }
     draw_panel_strokes(
         &mut pixmap,
-        project,
         context.panel,
         scale,
         image_height,
@@ -1145,107 +1146,26 @@ fn warning_box(pixmap: &mut Pixmap, rect: Rect, layer: &Layer, label: &str, scal
 
 fn draw_panel_strokes(
     pixmap: &mut Pixmap,
-    project: &Project,
     panel: &Panel,
     output_scale: f32,
     image_height: u32,
     field_prefix: &str,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), RenderError> {
-    let dense = panel
-        .strokes
-        .iter()
-        .map(|stroke| stroke.points.len())
-        .sum::<usize>()
-        >= MIN_STROKE_PATH_POINTS;
-    let format_width = project.format.width.max(1);
-    let format_height = project.format.height.max(1);
-    let dense_raster_scale = (MAX_DENSE_STROKE_RASTER_EDGE / format_width as f32)
-        .min(MAX_DENSE_STROKE_RASTER_EDGE / format_height as f32)
-        .min(output_scale);
-    if dense && dense_raster_scale < output_scale {
-        let raster_width = (format_width as f32 * dense_raster_scale).ceil().max(1.0) as u32 + 2;
-        let raster_height = (format_height as f32 * dense_raster_scale).ceil().max(1.0) as u32 + 2;
-        let mut strokes =
-            Pixmap::new(raster_width, raster_height).ok_or_else(RenderError::canvas)?;
-        draw_strokes(
-            &mut strokes,
-            panel,
-            StrokeRenderPlan {
-                draw_scale: dense_raster_scale,
-                simplify_scale: output_scale,
-                draw_offset: 1.0,
-                budget_size: (pixmap.width(), image_height),
-                minimum_width: 0.01,
-            },
-            field_prefix,
-            warnings,
-        );
-        composite_nearest_stroke_raster(
-            pixmap,
-            &strokes,
-            output_scale / dense_raster_scale,
-            image_height,
-        );
-    } else {
-        draw_strokes(
-            pixmap,
-            panel,
-            StrokeRenderPlan {
-                draw_scale: output_scale,
-                simplify_scale: output_scale,
-                draw_offset: 0.0,
-                budget_size: (pixmap.width(), image_height),
-                minimum_width: 0.5,
-            },
-            field_prefix,
-            warnings,
-        );
-    }
+    draw_strokes(
+        pixmap,
+        panel,
+        StrokeRenderPlan {
+            draw_scale: output_scale,
+            simplify_scale: output_scale,
+            draw_offset: 0.0,
+            budget_size: (pixmap.width(), image_height),
+            minimum_width: 0.5,
+        },
+        field_prefix,
+        warnings,
+    );
     Ok(())
-}
-
-fn composite_nearest_stroke_raster(
-    target: &mut Pixmap,
-    source: &Pixmap,
-    scale: f32,
-    target_height: u32,
-) {
-    // Both loops advance across finite raster dimensions; neither revisits a source pixel.
-    for source_y in 0..source.height() {
-        for source_x in 0..source.width() {
-            let offset = ((source_y * source.width() + source_x) * 4) as usize;
-            let pixel = &source.data()[offset..offset + 4];
-            let alpha = u32::from(pixel[3]);
-            if alpha == 0 {
-                continue;
-            }
-            let unpremultiply =
-                |channel: u8| ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-            let left = (source_x as f32 - 1.0) * scale;
-            let top = (source_y as f32 - 1.0) * scale;
-            let right = source_x as f32 * scale;
-            let bottom = source_y as f32 * scale;
-            let Some(rect) = Rect::from_ltrb(
-                left.max(0.0),
-                top.max(0.0),
-                right.min(target.width() as f32),
-                bottom.min(target_height as f32),
-            ) else {
-                continue;
-            };
-            fill_rect(
-                target,
-                rect,
-                Color::from_rgba8(
-                    unpremultiply(pixel[0]),
-                    unpremultiply(pixel[1]),
-                    unpremultiply(pixel[2]),
-                    pixel[3],
-                ),
-            );
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1265,6 +1185,8 @@ fn draw_strokes(
     warnings: &mut Vec<Warning>,
 ) {
     let mut remaining_points = stroke_point_budget(plan.budget_size.0, plan.budget_size.1);
+    let mut remaining_ink =
+        f64::from(plan.budget_size.0) * f64::from(plan.budget_size.1) * STROKE_INK_AREA_MULTIPLE;
     // This iterator consumes exactly one input stroke per iteration, so preparation terminates
     // after at most `panel.strokes.len()` iterations.
     for (index, stroke) in panel.strokes.iter().enumerate() {
@@ -1319,13 +1241,53 @@ fn draw_strokes(
             });
             continue;
         }
-        if !raster_stroke_points(pixmap, &points, &paint, &style) {
+        let kept = ink_prefix_len(&points, f64::from(style.width), &mut remaining_ink);
+        if kept < points.len() {
+            warnings.push(Warning {
+                field: field.clone(),
+                message: format!(
+                    "stroke cut after {kept} of {} points to stay within the panel-wide ink limit",
+                    points.len()
+                ),
+            });
+        }
+        if kept >= 2 && !raster_stroke_points(pixmap, &points[..kept], &paint, &style) {
             warnings.push(Warning {
                 field,
                 message: "unsupported stroke points".into(),
             });
         }
+        if kept < points.len() {
+            let dropped = panel.strokes.len() - index - 1;
+            if dropped > 0 {
+                let noun = if dropped == 1 { "stroke" } else { "strokes" };
+                warnings.push(Warning {
+                    field: field_prefix.into(),
+                    message: format!(
+                        "{dropped} trailing {noun} dropped to stay within the panel-wide ink limit"
+                    ),
+                });
+            }
+            break;
+        }
     }
+}
+
+/// How many leading points of `points` fit in the remaining ink budget; spends what it keeps.
+/// Never invents or moves a point: the drawn stroke is always a prefix of the input.
+fn ink_prefix_len(points: &[[f32; 2]], width: f64, remaining_ink: &mut f64) -> usize {
+    // Each iteration consumes one segment of the finite slice, so this terminates.
+    for (segment, pair) in points.windows(2).enumerate() {
+        let dx = f64::from(pair[1][0] - pair[0][0]);
+        let dy = f64::from(pair[1][1] - pair[0][1]);
+        let ink = (dx * dx + dy * dy).sqrt() * width.max(1.0);
+        if ink > *remaining_ink {
+            *remaining_ink = 0.0;
+            return segment + 1;
+        }
+        *remaining_ink -= ink;
+    }
+    points.len()
 }
 
 fn raster_stroke_points(

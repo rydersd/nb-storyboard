@@ -926,14 +926,33 @@ fn render_scattered_stroke_points_is_bounded() {
             .all(|warning| !warning.message.contains("stroke points were simplified")),
         "a 100k-point stroke is below the output-scaled cap at 8192px"
     );
+    assert!(
+        rendered
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("panel-wide ink limit")),
+        "a canvas-crossing zigzag this long is cut at the ink limit, with a warning"
+    );
     let pixels = rgba(&rendered);
-    for (x, y) in [(0, 0), (4096, 2560), (8190, 5118)] {
-        assert_ne!(
-            pixels.get_pixel(x, y).0[..3],
-            [17, 17, 17],
-            "scattered stroke ink should reach ({x}, {y}), not collapse to a triangle"
-        );
+    let (cell_width, cell_height) = (pixels.width() / 8, pixels.height() / 8);
+    let mut inked_cells = 0;
+    for cell_y in 0..8 {
+        for cell_x in 0..8 {
+            let inked = (0..cell_height).step_by(2).any(|dy| {
+                (0..cell_width).step_by(2).any(|dx| {
+                    pixels
+                        .get_pixel(cell_x * cell_width + dx, cell_y * cell_height + dy)
+                        .0[..3]
+                        != [17, 17, 17]
+                })
+            });
+            inked_cells += usize::from(inked);
+        }
     }
+    assert!(
+        inked_cells >= 60,
+        "the kept part of the scattered stroke spreads across the canvas, not a triangle: {inked_cells}/64 cells"
+    );
 }
 
 #[test]
