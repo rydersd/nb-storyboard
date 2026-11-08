@@ -852,10 +852,11 @@ fn cli_thirty_scene_add_text_and_board_render_stays_under_two_seconds() {
         out: None,
     })
     .expect("render board panel");
+    let elapsed = started.elapsed();
+    eprintln!("30-scene add-text plus board render: {elapsed:?}");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "edit plus render took {:?}",
-        started.elapsed()
+        elapsed < Duration::from_secs(2),
+        "edit plus render took {elapsed:?}"
     );
 }
 
