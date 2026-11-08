@@ -1,13 +1,17 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 use storyboard_core::ops::{RestoreAction, RestoreTarget};
 use storyboard_core::{AgentAuthor, Author, Format, Op, Pin};
 use storyboard_store::{
-    CommitError, cache_put, commit, create, history, import_source, open, prune_cache, version_of,
+    CommitError, cache_put, commit, create, history, import_source, open, prune_cache, undo,
+    version_of,
 };
 
 fn format() -> Format {
@@ -159,6 +163,23 @@ proptest! {
         prop_assert!(dishonest.is_err(), "an agent landed a sticky under another author");
         prop_assert!(!open(directory.path()).expect("open").project.stickies.iter().any(|item| item.id == "sticky-dishonest"));
 
+        let dishonest_reply = commit(
+            directory.path(),
+            &human.version,
+            vec![Op::ReplySticky {
+                sticky: "sticky-human".into(),
+                id: Some("sticky-dishonest-reply".into()),
+                text: "Generated reply".into(),
+                kind: "note".into(),
+                author: if other_agent { agent("someone-else") } else { Author::Human },
+                created: "2026-11-07T00:00:01Z".into(),
+            }],
+            committer.clone(),
+            None,
+        );
+        prop_assert!(dishonest_reply.is_err(), "an agent landed a reply under another author");
+        prop_assert!(!open(directory.path()).expect("open").project.stickies.iter().any(|item| item.id == "sticky-dishonest-reply"));
+
         let honest = commit(
             directory.path(),
             &human.version,
@@ -223,6 +244,19 @@ proptest! {
         prop_assert!(prune_cache(directory.path(), 0).is_err(), "prune_cache followed a symlink outside the project");
         prop_assert_eq!(fs::read(&marker).expect("outside marker survived"), b"keep");
         prop_assert_eq!(fs::read_dir(outside.path().join("content")).expect("outside content").count(), 1);
+
+        let outside_sources = tempfile::tempdir().expect("outside sources");
+        let source_marker = outside_sources.path().join("keep");
+        fs::write(&source_marker, b"keep").expect("source marker");
+        symlink(outside_sources.path(), directory.path().join("sources/link")).expect("source symlink");
+        let source_input = tempfile::NamedTempFile::new().expect("source input");
+        fs::write(source_input.path(), &payload).expect("source input bytes");
+        prop_assert!(
+            import_source(directory.path(), source_input.path(), Path::new("sources/link/escaped.bin")).is_err(),
+            "import_source followed a symlink outside sources"
+        );
+        prop_assert_eq!(fs::read(&source_marker).expect("source marker survived"), b"keep");
+        prop_assert!(!outside_sources.path().join("escaped.bin").exists());
     }
 
     #[test]
@@ -274,5 +308,191 @@ proptest! {
         prop_assert_eq!(&rewritten["scenes"][0]["shots"][0][&name], &future);
         prop_assert_eq!(&rewritten["scenes"][0]["shots"][0]["takes"][0][&name], &future);
         prop_assert_eq!(&rewritten["scenes"][0]["shots"][0]["takes"][0]["panels"][0][&name], &future);
+    }
+}
+
+#[test]
+fn law_validity_commit_rejects_invalid_result() {
+    let directory = project();
+    let initial = open(directory.path()).expect("initial open");
+    let invalid = commit(
+        directory.path(),
+        &initial.version,
+        vec![add_scene("bad/id", "Invalid")],
+        Author::Human,
+        None,
+    );
+    assert!(invalid.is_err(), "commit landed an invalid project");
+    let loaded = open(directory.path()).expect("project remains valid");
+    assert_eq!(loaded.version, initial.version);
+    assert!(loaded.project.scenes.is_empty());
+}
+
+#[test]
+fn law_no_lost_work_external_edit_has_real_footprints() {
+    let directory = project();
+    let initial = open(directory.path()).expect("initial open").version;
+    let scene = commit(
+        directory.path(),
+        &initial,
+        vec![add_scene("scene-a", "Original")],
+        Author::Human,
+        None,
+    )
+    .expect("seed scene");
+
+    let path = directory.path().join("project.json");
+    let mut document: Value =
+        serde_json::from_slice(&fs::read(&path).expect("project bytes")).expect("project json");
+    document["scenes"][0]["title"] = json!("Hand edit");
+    let edited = serde_json::to_vec_pretty(&document).expect("serialize hand edit");
+    fs::write(&path, &edited).expect("write hand edit");
+
+    let stale = commit(
+        directory.path(),
+        &scene.version,
+        vec![update_scene("scene-a", "Agent edit")],
+        Author::Human,
+        None,
+    );
+    assert!(matches!(stale, Err(CommitError::Conflict { .. })));
+    let loaded = open(directory.path()).expect("open after conflict");
+    assert_eq!(loaded.project.scenes[0].title, "Hand edit");
+}
+
+#[test]
+fn law_containment_cache_put_creates_missing_cache() {
+    let directory = tempfile::tempdir().expect("fresh clone root");
+    let relative = cache_put(directory.path(), b"generated cache value")
+        .expect("cache_put creates a missing .cache");
+    assert!(relative.starts_with(".cache/content"));
+    assert_eq!(
+        fs::read(directory.path().join(relative)).expect("cached bytes"),
+        b"generated cache value"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn law_store_sequences_commit_undo_and_concurrent(
+        titles in prop::collection::vec("[A-Za-z0-9]{1,10}", 3..7),
+        nested_depth in 1usize..4,
+    ) {
+        let directory = project();
+        let initial = open(directory.path()).expect("initial open").version;
+        let seeded = commit(
+            directory.path(),
+            &initial,
+            vec![
+                add_scene("scene-a", "A"),
+                add_scene("scene-b", "B"),
+            ],
+            Author::Human,
+            None,
+        ).expect("seed scenes");
+        let mut current = seeded.version;
+
+        for (index, title) in titles.iter().enumerate() {
+            let generated_title = format!("{title}-{index}");
+            let mut op = update_scene(
+                if index % 2 == 0 {
+                    "scene-a"
+                } else {
+                    "scene-b"
+                },
+                &generated_title,
+            );
+            for _ in 0..nested_depth {
+                op = Op::Batch { ops: vec![op] };
+            }
+            current = commit(directory.path(), &current, vec![op], Author::Human, None)
+                .expect("generated commit")
+                .version;
+        }
+        let before_undo = open(directory.path()).expect("before undo").project;
+        current = undo(directory.path(), &current, Author::Human, 1)
+            .expect("single-step undo")
+            .version;
+        prop_assert_ne!(open(directory.path()).expect("after single undo").project, before_undo);
+        current = undo(directory.path(), &current, Author::Human, 2)
+            .expect("multi-step undo")
+            .version;
+        prop_assert_eq!(open(directory.path()).expect("after multi undo").version, current.clone());
+
+        let base = current;
+        let barrier = Arc::new(Barrier::new(3));
+        let mut workers = Vec::new();
+        for (scene, title) in [("scene-a", "Thread A"), ("scene-b", "Thread B")] {
+            let path = directory.path().to_path_buf();
+            let base = base.clone();
+            let barrier = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                barrier.wait();
+                commit(&path, &base, vec![update_scene(scene, title)], Author::Human, None)
+            }));
+        }
+        barrier.wait();
+        for worker in workers {
+            worker.join().expect("commit thread").expect("disjoint concurrent commit");
+        }
+        let loaded = open(directory.path()).expect("after concurrent commits");
+        prop_assert_eq!(loaded.project.scenes.iter().find(|scene| scene.id == "scene-a").expect("scene a").title.as_str(), "Thread A");
+        prop_assert_eq!(loaded.project.scenes.iter().find(|scene| scene.id == "scene-b").expect("scene b").title.as_str(), "Thread B");
+    }
+}
+
+#[test]
+#[ignore = "subprocess helper"]
+fn law_unbroken_history_crash_worker() {
+    let Ok(dir) = std::env::var("NB_LAW_PROJECT") else {
+        return;
+    };
+    let base = std::env::var("NB_LAW_BASE").expect("base");
+    let id = std::env::var("NB_LAW_SCENE").expect("scene");
+    commit(
+        Path::new(&dir),
+        &base,
+        vec![add_scene(&id, "Crash")],
+        agent("crash-worker"),
+        None,
+    )
+    .expect("commit");
+}
+
+#[test]
+fn law_unbroken_history_recovers_each_crash_point() {
+    let executable = std::env::current_exe().expect("test executable");
+    for point in ["after_archive", "after_tmp", "after_rename", "after_log"] {
+        let directory = project();
+        let base = open(directory.path()).expect("open").version;
+        let status = Command::new(&executable)
+            .arg("--exact")
+            .arg("law_unbroken_history_crash_worker")
+            .arg("--ignored")
+            .env("NB_LAW_PROJECT", directory.path())
+            .env("NB_LAW_BASE", &base)
+            .env("NB_LAW_SCENE", format!("scene-{point}"))
+            .env("NB_STORYBOARD_TEST_CRASH_AT", point)
+            .status()
+            .expect("crash worker");
+        assert!(!status.success(), "worker did not crash at {point}");
+
+        open(directory.path()).unwrap_or_else(|error| panic!("reopen after {point}: {error}"));
+        let current = open(directory.path()).expect("current").version;
+        commit(
+            directory.path(),
+            &current,
+            vec![add_scene(&format!("followup-{point}"), "Followup")],
+            Author::Human,
+            None,
+        )
+        .expect("follow-up commit after recovery");
+        let mut records = history(directory.path(), usize::MAX).expect("history");
+        records.reverse();
+        for pair in records.windows(2) {
+            assert_eq!(pair[1].parent, pair[0].version, "broken history at {point}");
+        }
     }
 }

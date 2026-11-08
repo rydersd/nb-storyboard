@@ -1,3 +1,9 @@
+use std::{
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 use storyboard_core::{
@@ -10,6 +16,186 @@ const OP_COUNT: usize = 40;
 
 fn fixture() -> Project {
     serde_json::from_str(SMALL).expect("small fixture")
+}
+
+/// Builds a valid, structurally rich project while allowing proptest to vary content and order.
+/// The fixed ids keep failing cases readable; the generated values still reach every object level.
+fn generated_project(salt: &str, reverse: bool) -> Project {
+    let mut document: Value = serde_json::from_str(SMALL).expect("small fixture json");
+    let future = json!({"salt": salt, "values": [1, 2, 3]});
+    let add_extra = |value: &mut Value, level: &str| {
+        value
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("{level} is an object"))
+            .insert(format!("future_{level}"), future.clone());
+    };
+
+    document["title"] = json!(format!("Generated {salt}"));
+    add_extra(&mut document, "project");
+    add_extra(&mut document["format"], "format");
+    add_extra(&mut document["layout"], "layout");
+    add_extra(
+        &mut document["layout"]["positions"]["shot:shot-1"],
+        "position",
+    );
+
+    for scene in document["scenes"].as_array_mut().expect("scenes") {
+        add_extra(scene, "scene");
+        for shot in scene["shots"].as_array_mut().expect("shots") {
+            shot["action"] = json!(format!("Action {salt}"));
+            add_extra(shot, "shot");
+            for take in shot["takes"].as_array_mut().expect("takes") {
+                add_extra(take, "take");
+                for panel in take["panels"].as_array_mut().expect("panels") {
+                    add_extra(panel, "panel");
+                }
+            }
+        }
+    }
+
+    document["scenes"]
+        .as_array_mut()
+        .expect("scenes")
+        .push(json!({
+            "id": "scene-removable",
+            "title": format!("Removable {salt}"),
+            "shots": [{
+                "id": "shot-removable",
+                "title": "Subtree",
+                "duration": 2.0,
+                "selected_take": "take-removable",
+                "takes": [{
+                    "id": "take-removable",
+                    "name": "Nested",
+                    "panels": [{
+                        "id": "panel-removable",
+                        "time": 0.0,
+                        "layers": [{
+                            "id": "layer-removable",
+                            "type": "box",
+                            "x": 1.0,
+                            "y": 2.0,
+                            "width": 10.0,
+                            "height": 20.0,
+                            "future_layer": future
+                        }],
+                        "future_panel": future
+                    }],
+                    "future_take": future
+                }],
+                "future_shot": future
+            }],
+            "future_scene": future
+        }));
+
+    let panel = &mut document["scenes"][0]["shots"][0]["takes"][0]["panels"][0];
+    panel["layers"] = json!([
+        {
+            "id": "layer-image",
+            "type": "image",
+            "x": 0.0,
+            "y": 0.0,
+            "width": 120.0,
+            "height": 80.0,
+            "src": format!("sources/missing-{salt}.png"),
+            "fit": "cover",
+            "crop": {"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0, "future_crop": future},
+            "future_layer": future
+        },
+        {
+            "id": "layer-text",
+            "type": "text",
+            "x": 10.0,
+            "y": 10.0,
+            "width": 200.0,
+            "height": 80.0,
+            "text": format!("Text {salt}"),
+            "font_size": 24.0,
+            "weight": "bold",
+            "align": "center",
+            "color": "white",
+            "future_layer": future
+        },
+        {
+            "id": "layer-solid",
+            "type": "solid",
+            "x": 0.0,
+            "y": 0.0,
+            "width": 20.0,
+            "height": 20.0,
+            "fill": "#123456",
+            "future_layer": future
+        },
+        {
+            "id": "layer-box",
+            "type": "box",
+            "x": 30.0,
+            "y": 40.0,
+            "width": 50.0,
+            "height": 60.0,
+            "future_layer": future
+        }
+    ]);
+    panel["strokes"] = json!([{
+        "color": "white",
+        "width": 2.0,
+        "points": [[1.0, 2.0], [3.0, 4.0]],
+        "future_stroke": future
+    }]);
+
+    for cut in document["cuts"].as_array_mut().expect("cuts") {
+        add_extra(cut, "cut");
+        for clip in cut["clips"].as_array_mut().expect("clips") {
+            add_extra(clip, "clip");
+            add_extra(&mut clip["source"], "clip_source");
+            if clip["source"].get("shot").is_some() {
+                add_extra(&mut clip["source"]["shot"], "shot_source");
+            } else {
+                add_extra(&mut clip["source"]["cut"], "cut_source");
+            }
+        }
+    }
+    document["cuts"]
+        .as_array_mut()
+        .expect("cuts")
+        .push(json!({
+            "id": "cut-leaf",
+            "name": format!("Leaf {salt}"),
+            "clips": [{
+                "id": "clip-leaf",
+                "source": {"shot": {"shot": "shot-4", "future_shot_source": future}, "future_clip_source": future},
+                "future_clip": future
+            }],
+            "future_cut": future
+        }));
+
+    document["stickies"] = json!([
+        {"id":"sticky-none","text":"None","kind":"note","author":"human","pin":"none","created":"2026-11-07T00:00:00Z","future_sticky":future},
+        {"id":"sticky-scene","text":"Scene","kind":"todo","author":"human","pin":"scene:scene-1","created":"2026-11-07T00:00:00Z","future_sticky":future},
+        {"id":"sticky-shot","text":"Shot","kind":"question","author":{"agent":{"name":format!("agent-{salt}"),"future_agent":future},"future_author":future},"pin":"shot:shot-1","created":"2026-11-07T00:00:00Z","future_sticky":future},
+        {"id":"sticky-take","text":"Take","kind":"note","author":"human","pin":"take:shot-1/take-1","created":"2026-11-07T00:00:00Z","future_sticky":future},
+        {"id":"sticky-panel","text":"Panel","kind":"note","author":"human","pin":"panel:shot-1/take-1/panel-1","created":"2026-11-07T00:00:00Z","future_sticky":future},
+        {"id":"sticky-layer","text":"Layer","kind":"note","author":"human","pin":"layer:shot-1/take-1/panel-1/layer-box","created":"2026-11-07T00:00:00Z","future_sticky":future},
+        {"id":"sticky-clip","text":"Clip","kind":"note","author":"human","pin":"clip:cut-main/clip-1","created":"2026-11-07T00:00:00Z","future_sticky":future},
+        {"id":"sticky-reply","text":format!("Reply {salt}"),"kind":"note","author":{"agent":{"name":format!("agent-{salt}"),"future_agent":future},"future_author":future},"pin":"none","reply_to":"sticky-none","created":"2026-11-07T00:00:01Z","future_sticky":future}
+    ]);
+
+    if reverse {
+        document["scenes"].as_array_mut().expect("scenes").reverse();
+        document["cuts"].as_array_mut().expect("cuts").reverse();
+        document["stickies"]
+            .as_array_mut()
+            .expect("stickies")
+            .reverse();
+    }
+
+    let project: Project = serde_json::from_value(document).expect("generated project");
+    assert!(
+        validate(&project).is_empty(),
+        "generator produced invalid project: {:?}",
+        validate(&project)
+    );
+    project
 }
 
 fn patch(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Map<String, Value> {
@@ -50,10 +236,78 @@ fn setup(project: &mut Project, op: Op) {
     apply(project, &op).unwrap_or_else(|error| panic!("law setup failed for {op:?}: {error:?}"));
 }
 
+fn nested_batch(mut op: Op, depth: usize) -> Op {
+    for _ in 0..depth {
+        op = Op::Batch { ops: vec![op] };
+    }
+    op
+}
+
+fn sequence_op(selector: u8, index: usize, salt: &str) -> Op {
+    let changed = format!("sequence-{salt}-{index}");
+    match selector % 8 {
+        0 => Op::UpdateScene {
+            scene: "scene-1".into(),
+            patch: patch([("title", json!(changed))]),
+        },
+        1 => Op::UpdateShot {
+            shot: "shot-1".into(),
+            patch: patch([("action", json!(changed))]),
+        },
+        2 => Op::UpdateTake {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            patch: patch([("name", json!(changed))]),
+        },
+        3 => Op::UpdatePanel {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+            patch: patch([("title", json!(changed))]),
+        },
+        4 => Op::UpdateLayer {
+            shot: "shot-1".into(),
+            take: "take-1".into(),
+            panel: "panel-1".into(),
+            layer: "layer-box".into(),
+            patch: patch([("label", json!(changed))]),
+        },
+        5 => Op::UpdateSticky {
+            sticky: "sticky-none".into(),
+            patch: patch([("text", json!(changed))]),
+        },
+        6 => Op::UpdateClip {
+            cut: "cut-main".into(),
+            clip: "clip-2".into(),
+            patch: patch([("in", json!((index + 1) as u64))]),
+        },
+        _ => Op::MoveNode {
+            node: "shot:shot-1".into(),
+            position: Some(Position {
+                x: index as f64,
+                y: salt.len() as f64,
+                extra: Map::from_iter([("future_position".into(), json!(salt))]),
+            }),
+        },
+    }
+}
+
+fn invalid_sequence_op(index: usize) -> Op {
+    Op::UpdateScene {
+        scene: format!("missing-scene-{index}"),
+        patch: patch([("title", json!("invalid"))]),
+    }
+}
+
 /// Returns one applicable public operation for every public operation variant. Generated values
 /// flow through the editable text and authorship fields, while fixed ids keep each case shrinkable.
-fn generated_op_case(kind: usize, salt: &str, agent_authored: bool) -> (&'static str, Project, Op) {
-    let mut project = fixture();
+fn generated_op_case(
+    kind: usize,
+    salt: &str,
+    agent_authored: bool,
+    reverse: bool,
+) -> (&'static str, Project, Op) {
+    let mut project = generated_project(salt, reverse);
     let changed = format!("generated-{salt}");
     let case = match kind {
         0 => (
@@ -90,7 +344,7 @@ fn generated_op_case(kind: usize, salt: &str, agent_authored: bool) -> (&'static
             (
                 "remove_scene",
                 Op::RemoveScene {
-                    scene: "scene-generated".into(),
+                    scene: "scene-removable".into(),
                 },
             )
         }
@@ -121,7 +375,7 @@ fn generated_op_case(kind: usize, salt: &str, agent_authored: bool) -> (&'static
             setup(
                 &mut project,
                 Op::AddShot {
-                    scene: "scene-1".into(),
+                    scene: "scene-removable".into(),
                     id: Some("shot-generated".into()),
                     title: changed,
                     index: None,
@@ -130,7 +384,7 @@ fn generated_op_case(kind: usize, salt: &str, agent_authored: bool) -> (&'static
             (
                 "remove_shot",
                 Op::RemoveShot {
-                    shot: "shot-generated".into(),
+                    shot: "shot-removable".into(),
                 },
             )
         }
@@ -301,7 +555,7 @@ fn generated_op_case(kind: usize, salt: &str, agent_authored: bool) -> (&'static
                 shot: "shot-1".into(),
                 take: "take-1".into(),
                 panel: "panel-1".into(),
-                layer: "layer-1".into(),
+                layer: "layer-box".into(),
                 patch: patch([("label", json!(changed))]),
             },
         ),
@@ -319,7 +573,7 @@ fn generated_op_case(kind: usize, salt: &str, agent_authored: bool) -> (&'static
         24 => (
             "remove_sticky",
             Op::RemoveSticky {
-                sticky: "sticky-1".into(),
+                sticky: "sticky-scene".into(),
             },
         ),
         25 => {
@@ -345,7 +599,7 @@ fn generated_op_case(kind: usize, salt: &str, agent_authored: bool) -> (&'static
         26 => (
             "update_sticky",
             Op::UpdateSticky {
-                sticky: "sticky-1".into(),
+                sticky: "sticky-none".into(),
                 patch: patch([("text", json!(changed))]),
             },
         ),
@@ -377,8 +631,8 @@ fn generated_op_case(kind: usize, salt: &str, agent_authored: bool) -> (&'static
             "update_clip",
             Op::UpdateClip {
                 cut: "cut-main".into(),
-                clip: "clip-1".into(),
-                patch: patch([("in", json!(1)), ("out", json!(12)), ("slot", json!(14))]),
+                clip: "clip-2".into(),
+                patch: patch([("source", json!({"cut": {"cut": "cut-leaf"}}))]),
             },
         ),
         31 => (
@@ -453,13 +707,13 @@ fn generated_op_case(kind: usize, salt: &str, agent_authored: bool) -> (&'static
         37 => (
             "resolve_sticky",
             Op::ResolveSticky {
-                sticky: "sticky-1".into(),
+                sticky: "sticky-none".into(),
             },
         ),
         38 => (
             "reply_sticky",
             Op::ReplySticky {
-                sticky: "sticky-1".into(),
+                sticky: "sticky-none".into(),
                 id: Some("sticky-generated".into()),
                 text: changed,
                 kind: "note".into(),
@@ -487,9 +741,15 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     #[test]
-    fn law_inverse(salt in "[A-Za-z0-9]{1,12}", agent_authored in any::<bool>()) {
+    fn law_inverse(
+        salt in "[A-Za-z0-9]{1,12}",
+        agent_authored in any::<bool>(),
+        reverse in any::<bool>(),
+        selectors in prop::collection::vec(any::<u8>(), 1..9),
+        depth in 1usize..4,
+    ) {
         for kind in 0..OP_COUNT {
-            let (name, mut project, op) = generated_op_case(kind, &salt, agent_authored);
+            let (name, mut project, op) = generated_op_case(kind, &salt, agent_authored, reverse);
             let original = project.clone();
             let applied = apply(&mut project, &op)
                 .unwrap_or_else(|error| panic!("generated {name} failed: {error:?}"));
@@ -499,21 +759,66 @@ proptest! {
             }
             prop_assert_eq!(&project, &original, "{}", name);
         }
+
+        let mut project = generated_project(&salt, reverse);
+        let original = project.clone();
+        let mut inverse_groups = Vec::new();
+        for (index, selector) in selectors.iter().copied().enumerate() {
+            if index % 3 == 1 {
+                let before_invalid = project.clone();
+                prop_assert!(apply(&mut project, &invalid_sequence_op(index)).is_err());
+                prop_assert_eq!(&project, &before_invalid, "invalid op was not atomic");
+            }
+            let op = nested_batch(sequence_op(selector, index, &salt), depth);
+            let applied = apply(&mut project, &op)
+                .unwrap_or_else(|error| panic!("sequence step {index} failed: {error:?}"));
+            inverse_groups.push(applied.inverse);
+        }
+        for group in inverse_groups.into_iter().rev() {
+            for inverse in group {
+                apply(&mut project, &inverse).expect("sequence inverse");
+            }
+        }
+        prop_assert_eq!(project, original, "generated sequence did not invert");
     }
 
     #[test]
-    fn law_validity(salt in "[A-Za-z0-9]{1,12}", agent_authored in any::<bool>()) {
+    fn law_validity(
+        salt in "[A-Za-z0-9]{1,12}",
+        agent_authored in any::<bool>(),
+        reverse in any::<bool>(),
+        selectors in prop::collection::vec(any::<u8>(), 1..9),
+        depth in 1usize..4,
+    ) {
         for kind in 0..OP_COUNT {
-            let (name, mut project, op) = generated_op_case(kind, &salt, agent_authored);
+            let (name, mut project, op) = generated_op_case(kind, &salt, agent_authored, reverse);
             apply(&mut project, &op)
                 .unwrap_or_else(|error| panic!("generated {name} failed: {error:?}"));
             prop_assert!(validate(&project).is_empty(), "{} left an invalid project", name);
         }
+
+        let mut project = generated_project(&salt, reverse);
+        let round_trip: Project = serde_json::from_value(
+            serde_json::to_value(&project).expect("serialize generated project")
+        ).expect("deserialize generated project");
+        prop_assert_eq!(&round_trip, &project, "unknown fields did not round trip");
+        for (index, selector) in selectors.iter().copied().enumerate() {
+            let op = nested_batch(sequence_op(selector, index, &salt), depth);
+            apply(&mut project, &op).expect("generated sequence op");
+            prop_assert!(validate(&project).is_empty(), "sequence step {index} invalid");
+            let before_invalid = project.clone();
+            prop_assert!(apply(&mut project, &invalid_sequence_op(index)).is_err());
+            prop_assert_eq!(&project, &before_invalid);
+        }
     }
 
     #[test]
-    fn law_drawable(title in "[A-Za-z0-9 ]{1,20}", color in prop::sample::select(vec!["#000000", "#123456", "white", "red"])) {
-        let mut project = fixture();
+    fn law_drawable(
+        title in "[A-Za-z0-9 ]{1,20}",
+        color in prop::sample::select(vec!["#000000", "#123456", "white", "red"]),
+        reverse in any::<bool>(),
+    ) {
+        let mut project = generated_project(&title.replace(' ', "x"), reverse);
         apply(&mut project, &Op::UpdatePanel {
             shot: "shot-1".into(),
             take: "take-1".into(),
@@ -522,6 +827,7 @@ proptest! {
         }).expect("generated drawable edit");
         prop_assert!(validate(&project).is_empty());
         let root = tempfile::tempdir().expect("render root");
+        let mut rendered_panels = 0usize;
         for scene in &project.scenes {
             for shot in &scene.shots {
                 for take in &shot.takes {
@@ -536,10 +842,12 @@ proptest! {
                             RenderMode::Stage,
                         );
                         prop_assert!(rendered.is_ok(), "accepted panel failed to render: {rendered:?}");
+                        rendered_panels += 1;
                     }
                 }
             }
         }
+        prop_assert!(rendered_panels > 1, "drawable law rendered only one panel");
     }
 
     #[test]
@@ -552,16 +860,16 @@ proptest! {
             scene: "scene-2".into(),
             patch: patch([("title", json!(right))]),
         };
-        let mut probe = fixture();
+        let mut probe = generated_project(&left.replace(' ', "x"), false);
         let left_footprints = apply(&mut probe, &first).expect("left edit").footprints;
-        let mut probe = fixture();
+        let mut probe = generated_project(&left.replace(' ', "x"), false);
         let right_footprints = apply(&mut probe, &second).expect("right edit").footprints;
         prop_assert!(disjoint(&left_footprints, &right_footprints));
 
-        let mut left_then_right = fixture();
+        let mut left_then_right = generated_project(&left.replace(' ', "x"), false);
         apply(&mut left_then_right, &first).expect("first edit");
         apply(&mut left_then_right, &second).expect("second edit");
-        let mut right_then_left = fixture();
+        let mut right_then_left = generated_project(&left.replace(' ', "x"), false);
         apply(&mut right_then_left, &second).expect("second edit");
         apply(&mut right_then_left, &first).expect("first edit");
         prop_assert_eq!(left_then_right, right_then_left);
@@ -569,7 +877,7 @@ proptest! {
 
     #[test]
     fn law_determinism(title in "[A-Za-z0-9 ]{1,20}") {
-        let mut project = fixture();
+        let mut project = generated_project(&title.replace(' ', "x"), false);
         apply(&mut project, &Op::UpdateShot {
             shot: "shot-1".into(),
             patch: patch([("title", json!(title))]),
@@ -582,5 +890,44 @@ proptest! {
         let first_render = render_panel(&project, root.path(), "shot-1", "take-1", "panel-1", 64, RenderMode::Stage).expect("first render");
         let second_render = render_panel(&project, root.path(), "shot-1", "take-1", "panel-1", 64, RenderMode::Stage).expect("second render");
         prop_assert_eq!(first_render, second_render);
+    }
+}
+
+#[test]
+fn law_determinism_cycle_worker() {
+    if std::env::var_os("NB_LAW_CYCLE_WORKER").is_none() {
+        return;
+    }
+    let mut project = fixture();
+    project.cuts[1].clips[0].source = ClipSource::Cut(storyboard_core::CutSource {
+        cut: "cut-main".into(),
+        extra: Map::new(),
+        source_extra: Map::new(),
+    });
+    assert!(compile_active(&project).is_err(), "cyclic cut compiled");
+}
+
+#[test]
+fn law_determinism_cyclic_compile_terminates() {
+    let executable = std::env::current_exe().expect("current law test executable");
+    let mut child = Command::new(executable)
+        .arg("law_determinism_cycle_worker")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env("NB_LAW_CYCLE_WORKER", "1")
+        .spawn()
+        .expect("spawn cyclic compile worker");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(status) = child.try_wait().expect("poll cyclic compile worker") {
+            assert!(status.success(), "cyclic compile worker failed: {status}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().expect("kill non-terminating compile worker");
+            let _ = child.wait();
+            panic!("cyclic cut compilation did not terminate within two seconds");
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
