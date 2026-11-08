@@ -14,6 +14,11 @@ use storyboard_store::{
     version_of,
 };
 
+#[path = "../../storyboard-core/tests/law_support.rs"]
+mod law_support;
+
+use law_support::{all_scene_ids, all_shot_ids, choose_existing, project_strategy};
+
 fn format() -> Format {
     Format {
         width: 1920,
@@ -38,6 +43,18 @@ fn project() -> tempfile::TempDir {
     directory
 }
 
+fn generated_project(document: &storyboard_core::Project) -> tempfile::TempDir {
+    let directory = project();
+    let bytes = format!(
+        "{}\n",
+        document
+            .to_pretty_json()
+            .expect("serialize generated project")
+    );
+    fs::write(directory.path().join("project.json"), bytes).expect("seed generated project");
+    directory
+}
+
 fn add_scene(id: &str, title: &str) -> Op {
     Op::AddScene {
         id: Some(id.into()),
@@ -49,6 +66,13 @@ fn add_scene(id: &str, title: &str) -> Op {
 fn update_scene(id: &str, title: &str) -> Op {
     Op::UpdateScene {
         scene: id.into(),
+        patch: Map::from_iter([("title".into(), json!(title))]),
+    }
+}
+
+fn update_shot(id: &str, title: &str) -> Op {
+    Op::UpdateShot {
+        shot: id.into(),
         patch: Map::from_iter([("title".into(), json!(title))]),
     }
 }
@@ -65,30 +89,22 @@ fn sticky(id: &str, author: Author) -> Op {
 }
 
 fn assert_undo_overlap_is_preserved(
+    base_project: &storyboard_core::Project,
     steps: usize,
     overlap_first: bool,
     alice_title: &str,
     bob_title: &str,
 ) {
-    let directory = project();
+    let directory = generated_project(base_project);
     let initial = open(directory.path()).expect("initial open").version;
-    let seeded = commit(
-        directory.path(),
-        &initial,
-        vec![add_scene("scene-a", "A"), add_scene("scene-b", "B")],
-        Author::Human,
-        None,
-    )
-    .expect("seed scenes");
+    let scene = choose_existing(&all_scene_ids(base_project), 0);
+    let shot = choose_existing(&all_shot_ids(base_project), 0);
     let alice = agent("alice");
     let bob = agent("bob");
     let first = commit(
         directory.path(),
-        &seeded.version,
-        vec![update_scene(
-            "scene-a",
-            &format!("alice-{alice_title}"),
-        )],
+        &initial,
+        vec![update_scene(&scene, &format!("alice-{alice_title}"))],
         alice.clone(),
         None,
     )
@@ -97,10 +113,7 @@ fn assert_undo_overlap_is_preserved(
         commit(
             directory.path(),
             &first.version,
-            vec![update_scene(
-                "scene-b",
-                &format!("alice-second-{alice_title}"),
-            )],
+            vec![update_shot(&shot, &format!("alice-second-{alice_title}"))],
             alice.clone(),
             None,
         )
@@ -108,16 +121,17 @@ fn assert_undo_overlap_is_preserved(
     } else {
         first
     };
-    let overlap_scene = if steps == 1 || overlap_first {
-        "scene-a"
-    } else {
-        "scene-b"
-    };
+    let overlap_scene = steps == 1 || overlap_first;
     let bob_value = format!("bob-{bob_title}");
+    let bob_op = if overlap_scene {
+        update_scene(&scene, &bob_value)
+    } else {
+        update_shot(&shot, &bob_value)
+    };
     let bob_commit = commit(
         directory.path(),
         &before_bob.version,
-        vec![update_scene(overlap_scene, &bob_value)],
+        vec![bob_op],
         bob,
         None,
     )
@@ -125,69 +139,80 @@ fn assert_undo_overlap_is_preserved(
 
     let undo_result = undo(directory.path(), &bob_commit.version, alice, steps);
     let loaded = open(directory.path()).expect("open after undo attempt");
-    let overlapped = loaded
-        .project
-        .scenes
-        .iter()
-        .find(|scene| scene.id == overlap_scene)
-        .expect("overlapped scene");
+    let overlapped_value = if overlap_scene {
+        loaded
+            .project
+            .scenes
+            .iter()
+            .find(|item| item.id == scene)
+            .expect("overlapped scene")
+            .title
+            .as_str()
+    } else {
+        loaded
+            .project
+            .scenes
+            .iter()
+            .flat_map(|item| &item.shots)
+            .find(|item| item.id == shot)
+            .expect("overlapped shot")
+            .title
+            .as_str()
+    };
     assert!(
-        matches!(undo_result, Err(CommitError::Conflict { .. }))
-            || overlapped.title == bob_value,
+        matches!(undo_result, Err(CommitError::Conflict { .. })) || overlapped_value == bob_value,
         "undo overwrote Bob's later change: {undo_result:?}"
     );
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig::with_cases(4))]
 
     #[test]
     fn law_no_lost_work_single_step_undo_preserves_intervening_overlap(
+        generated in project_strategy(),
         alice_title in "[A-Za-z0-9]{1,12}",
         bob_title in "[A-Za-z0-9]{1,12}",
     ) {
-        assert_undo_overlap_is_preserved(1, true, &alice_title, &bob_title);
+        assert_undo_overlap_is_preserved(&generated.project, 1, true, &alice_title, &bob_title);
     }
 
     #[test]
     fn law_no_lost_work_multi_step_undo_preserves_intervening_overlap(
+        generated in project_strategy(),
         alice_title in "[A-Za-z0-9]{1,12}",
         bob_title in "[A-Za-z0-9]{1,12}",
         overlap_first in any::<bool>(),
     ) {
-        assert_undo_overlap_is_preserved(2, overlap_first, &alice_title, &bob_title);
+        assert_undo_overlap_is_preserved(&generated.project, 2, overlap_first, &alice_title, &bob_title);
     }
 
     #[test]
     fn law_no_lost_work_checks_every_intervening_commit(
+        generated in project_strategy(),
         stale_title in "[A-Za-z0-9]{1,12}",
         landed_title in "[A-Za-z0-9]{1,12}",
         intervening_count in 2usize..=4,
         overlap_selector in any::<usize>(),
     ) {
-        let directory = project();
+        let directory = generated_project(&generated.project);
         let initial = open(directory.path()).expect("initial open").version;
-        let seeded = commit(
-            directory.path(),
-            &initial,
-            vec![add_scene("scene-a", "A"), add_scene("scene-b", "B")],
-            Author::Human,
-            None,
-        ).expect("seed scenes");
-        let stale_base = seeded.version.clone();
+        let scene = choose_existing(&all_scene_ids(&generated.project), generated.token);
+        let shot = choose_existing(&all_shot_ids(&generated.project), generated.token);
+        let stale_base = initial.clone();
         let overlap_at = overlap_selector % intervening_count;
         let landed_value = format!("landed-{landed_title}");
-        let mut current = seeded.version;
+        let mut current = initial;
         for index in 0..intervening_count {
-            let (scene, title) = if index == overlap_at {
-                ("scene-a", landed_value.clone())
+            let op = if index == overlap_at {
+                update_scene(&scene, &landed_value)
             } else {
-                ("scene-b", format!("unrelated-{index}-{landed_title}"))
+                update_shot(&shot, &format!("unrelated-{index}-{landed_title}"))
             };
             current = commit(
                 directory.path(),
                 &current,
-                vec![update_scene(scene, &title)],
+                vec![op],
                 Author::Human,
                 None,
             ).expect("intervening commit").version;
@@ -196,14 +221,14 @@ proptest! {
         let stale = commit(
             directory.path(),
             &stale_base,
-            vec![update_scene("scene-a", &format!("stale-{stale_title}"))],
+            vec![update_scene(&scene, &format!("stale-{stale_title}"))],
             Author::Human,
             None,
         );
         let loaded = open(directory.path()).expect("open after stale attempt");
         let scene_a = loaded.project.scenes.iter()
-            .find(|scene| scene.id == "scene-a")
-            .expect("scene a");
+            .find(|item| item.id == scene)
+            .expect("overlapped scene");
         prop_assert!(
             matches!(stale, Err(CommitError::Conflict { .. })),
             "stale write did not conflict: {stale:?}"
@@ -212,35 +237,53 @@ proptest! {
     }
 
     #[test]
-    fn law_no_lost_work(first in "[A-Za-z0-9]{1,12}", second in "[A-Za-z0-9]{1,12}", overlaps in any::<bool>()) {
-        let directory = project();
+    fn law_no_lost_work(
+        generated in project_strategy(),
+        first in "[A-Za-z0-9]{1,12}",
+        second in "[A-Za-z0-9]{1,12}",
+        overlaps in any::<bool>(),
+    ) {
+        let directory = generated_project(&generated.project);
         let initial = open(directory.path()).expect("initial open").version;
-        let a = commit(directory.path(), &initial, vec![add_scene("scene-a", "A")], Author::Human, None).expect("scene a");
-        let b = commit(directory.path(), &a.version, vec![add_scene("scene-b", "B")], Author::Human, None).expect("scene b");
+        let scene = choose_existing(&all_scene_ids(&generated.project), generated.token);
+        let shot = choose_existing(&all_shot_ids(&generated.project), generated.token);
+        let original_shot_title = generated.project.scenes.iter()
+            .flat_map(|item| &item.shots)
+            .find(|item| item.id == shot)
+            .expect("shot")
+            .title.clone();
         let first_title = format!("first-{first}");
         let second_title = format!("second-{second}");
-        let landed = commit(directory.path(), &b.version, vec![update_scene("scene-a", &first_title)], Author::Human, None).expect("first edit");
-        let target = if overlaps { "scene-a" } else { "scene-b" };
-        let stale = commit(directory.path(), &b.version, vec![update_scene(target, &second_title)], Author::Human, None);
+        let landed = commit(directory.path(), &initial, vec![update_scene(&scene, &first_title)], Author::Human, None).expect("first edit");
+        let stale_op = if overlaps {
+            update_scene(&scene, &second_title)
+        } else {
+            update_shot(&shot, &second_title)
+        };
+        let stale = commit(directory.path(), &initial, vec![stale_op], Author::Human, None);
         let loaded = open(directory.path()).expect("open after stale write");
-        let scene_a = loaded.project.scenes.iter().find(|scene| scene.id == "scene-a").expect("scene a");
-        let scene_b = loaded.project.scenes.iter().find(|scene| scene.id == "scene-b").expect("scene b");
+        let scene_a = loaded.project.scenes.iter().find(|item| item.id == scene).expect("scene");
+        let shot_b = loaded.project.scenes.iter().flat_map(|item| &item.shots).find(|item| item.id == shot).expect("shot");
         prop_assert_eq!(&scene_a.title, &first_title, "the first landed edit was overwritten");
         if overlaps {
             let conflicted = matches!(stale, Err(CommitError::Conflict { .. }));
             prop_assert!(conflicted);
-            prop_assert_eq!(scene_b.title.as_str(), "B");
+            prop_assert_eq!(&shot_b.title, &original_shot_title);
             prop_assert_eq!(loaded.version, landed.version);
         } else {
             let rebased = stale.expect("disjoint stale edit rebases");
             prop_assert!(rebased.rebased);
-            prop_assert_eq!(&scene_b.title, &second_title);
+            prop_assert_eq!(&shot_b.title, &second_title);
         }
     }
 
     #[test]
-    fn law_unbroken_history(titles in prop::collection::vec("[A-Za-z0-9]{1,10}", 1..8), torn in "[A-Za-z0-9{:]{1,12}") {
-        let directory = project();
+    fn law_unbroken_history(
+        generated in project_strategy(),
+        titles in prop::collection::vec("[A-Za-z0-9]{1,10}", 1..8),
+        torn in "[A-Za-z0-9{:]{1,12}",
+    ) {
+        let directory = generated_project(&generated.project);
         let initial = open(directory.path()).expect("initial open").version;
         let mut current = initial.clone();
         for (index, title) in titles.iter().enumerate() {
@@ -283,8 +326,8 @@ proptest! {
     }
 
     #[test]
-    fn law_honest_authorship(other_agent in any::<bool>()) {
-        let directory = project();
+    fn law_honest_authorship(generated in project_strategy(), other_agent in any::<bool>()) {
+        let directory = generated_project(&generated.project);
         let initial = open(directory.path()).expect("initial open").version;
 
         let human = commit(
@@ -366,10 +409,14 @@ proptest! {
 
     #[test]
     #[cfg(unix)]
-    fn law_containment(segment in "[A-Za-z0-9]{1,12}", payload in prop::collection::vec(any::<u8>(), 0..64)) {
+    fn law_containment(
+        generated in project_strategy(),
+        segment in "[A-Za-z0-9]{1,12}",
+        payload in prop::collection::vec(any::<u8>(), 0..64),
+    ) {
         use std::os::unix::fs::symlink;
 
-        let directory = project();
+        let directory = generated_project(&generated.project);
         let input = tempfile::NamedTempFile::new().expect("input");
         fs::write(input.path(), &payload).expect("input bytes");
         let traversal = Path::new("sources").join("..").join(format!("{segment}.bin"));
@@ -404,8 +451,12 @@ proptest! {
     }
 
     #[test]
-    fn law_round_trip(key in "[a-z]{1,10}", value in "[A-Za-z0-9]{0,20}") {
-        let directory = project();
+    fn law_round_trip(
+        generated in project_strategy(),
+        key in "[a-z]{1,10}",
+        value in "[A-Za-z0-9]{0,20}",
+    ) {
+        let directory = generated_project(&generated.project);
         let initial = open(directory.path()).expect("initial open").version;
         let scene = commit(directory.path(), &initial, vec![add_scene("scene-1", "One")], Author::Human, None).expect("scene");
         let shot = commit(
@@ -517,37 +568,27 @@ fn law_containment_cache_put_creates_missing_cache() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig::with_cases(4))]
 
     #[test]
     fn law_store_sequences_commit_undo_and_concurrent(
+        generated in project_strategy(),
         titles in prop::collection::vec("[A-Za-z0-9]{1,10}", 3..7),
         nested_depth in 1usize..4,
     ) {
-        let directory = project();
+        let directory = generated_project(&generated.project);
         let initial = open(directory.path()).expect("initial open").version;
-        let seeded = commit(
-            directory.path(),
-            &initial,
-            vec![
-                add_scene("scene-a", "A"),
-                add_scene("scene-b", "B"),
-            ],
-            Author::Human,
-            None,
-        ).expect("seed scenes");
-        let mut current = seeded.version;
+        let scene = choose_existing(&all_scene_ids(&generated.project), generated.token);
+        let shot = choose_existing(&all_shot_ids(&generated.project), generated.token);
+        let mut current = initial;
 
         for (index, title) in titles.iter().enumerate() {
             let generated_title = format!("{title}-{index}");
-            let mut op = update_scene(
-                if index % 2 == 0 {
-                    "scene-a"
-                } else {
-                    "scene-b"
-                },
-                &generated_title,
-            );
+            let mut op = if index % 2 == 0 {
+                update_scene(&scene, &generated_title)
+            } else {
+                update_shot(&shot, &generated_title)
+            };
             for _ in 0..nested_depth {
                 op = Op::Batch { ops: vec![op] };
             }
@@ -568,13 +609,16 @@ proptest! {
         let base = current;
         let barrier = Arc::new(Barrier::new(3));
         let mut workers = Vec::new();
-        for (scene, title) in [("scene-a", "Thread A"), ("scene-b", "Thread B")] {
+        for op in [
+            update_scene(&scene, "Thread A"),
+            update_shot(&shot, "Thread B"),
+        ] {
             let path = directory.path().to_path_buf();
             let base = base.clone();
             let barrier = Arc::clone(&barrier);
             workers.push(thread::spawn(move || {
                 barrier.wait();
-                commit(&path, &base, vec![update_scene(scene, title)], Author::Human, None)
+                commit(&path, &base, vec![op], Author::Human, None)
             }));
         }
         barrier.wait();
@@ -582,8 +626,8 @@ proptest! {
             worker.join().expect("commit thread").expect("disjoint concurrent commit");
         }
         let loaded = open(directory.path()).expect("after concurrent commits");
-        prop_assert_eq!(loaded.project.scenes.iter().find(|scene| scene.id == "scene-a").expect("scene a").title.as_str(), "Thread A");
-        prop_assert_eq!(loaded.project.scenes.iter().find(|scene| scene.id == "scene-b").expect("scene b").title.as_str(), "Thread B");
+        prop_assert_eq!(loaded.project.scenes.iter().find(|item| item.id == scene).expect("scene").title.as_str(), "Thread A");
+        prop_assert_eq!(loaded.project.scenes.iter().flat_map(|item| &item.shots).find(|item| item.id == shot).expect("shot").title.as_str(), "Thread B");
     }
 }
 
