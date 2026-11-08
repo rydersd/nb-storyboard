@@ -143,8 +143,10 @@ fn commit_locked(
     let mut candidate = project.clone();
     let mut inverses = Vec::new();
     let mut ours = Vec::new();
+    let mut created = Vec::new();
     for op in &ops {
         let applied = apply(&mut candidate, op).map_err(CommitError::Op)?;
+        created.extend(applied.created_ids);
         inverses.splice(0..0, applied.inverse);
         ours.extend(applied.footprints);
     }
@@ -196,7 +198,9 @@ fn commit_locked(
         Vec::new()
     };
     let bytes = serialize_project(&candidate).map_err(CommitError::Store)?;
-    let summary = note.clone().unwrap_or_else(|| summary_for(&intervening));
+    let summary = note
+        .clone()
+        .unwrap_or_else(|| summary_for(&ops, &intervening));
     let record = CommitRecord {
         version: version_of(&bytes),
         parent: current_version,
@@ -633,11 +637,113 @@ fn recovered_author() -> Author {
         extra: Map::new(),
     }
 }
-fn summary_for(intervening: &[CommitRecord]) -> String {
-    if intervening.is_empty() {
-        "project update".into()
+fn summary_for(ops: &[Op], intervening: &[CommitRecord]) -> String {
+    let prefix = if intervening.is_empty() {
+        ""
     } else {
-        "rebased project update".into()
+        "rebased "
+    };
+    let detail = ops.iter().map(op_summary).collect::<Vec<_>>().join("; ");
+    format!("{prefix}{detail}")
+}
+
+fn op_summary(op: &Op) -> String {
+    match op {
+        Op::Batch { ops } => format!(
+            "batch ({})",
+            ops.iter().map(op_summary).collect::<Vec<_>>().join("; ")
+        ),
+        Op::AddScene { .. } => "add-scene".into(),
+        Op::RemoveScene { scene } => format!("remove-scene {scene}"),
+        Op::MoveScene { scene, index } => format!("move-scene {scene} to {index}"),
+        Op::UpdateScene { scene, .. } => format!("update-scene {scene}"),
+        Op::AddShot { scene, .. } => format!("add-shot to {scene}"),
+        Op::RemoveShot { shot } => format!("remove-shot {shot}"),
+        Op::MoveShot { shot, index } => format!("move-shot {shot} to {index}"),
+        Op::UpdateShot { shot, .. } => format!("update-shot {shot}"),
+        Op::AddTake { shot, .. } => format!("add-take to {shot}"),
+        Op::RemoveTake { shot, take } => format!("remove-take {shot}/{take}"),
+        Op::MoveTake { shot, take, index } => format!("move-take {shot}/{take} to {index}"),
+        Op::UpdateTake { shot, take, .. } => format!("update-take {shot}/{take}"),
+        Op::SelectTake { shot, take } => format!("select-take {shot}/{take}"),
+        Op::DuplicateTake { shot, take, .. } => format!("duplicate-take {shot}/{take}"),
+        Op::AddPanel { shot, take, .. } => format!("add-panel to {shot}/{take}"),
+        Op::RemovePanel { shot, take, panel } => format!("remove-panel {shot}/{take}/{panel}"),
+        Op::MovePanel {
+            shot,
+            take,
+            panel,
+            index,
+        } => {
+            format!("move-panel {shot}/{take}/{panel} to {index}")
+        }
+        Op::UpdatePanel {
+            shot, take, panel, ..
+        } => format!("update-panel {shot}/{take}/{panel}"),
+        Op::AddLayer {
+            shot,
+            take,
+            panel,
+            layer_type,
+            ..
+        } => {
+            format!("add-{layer_type} to {shot}/{take}/{panel}")
+        }
+        Op::RemoveLayer {
+            shot,
+            take,
+            panel,
+            layer,
+        } => {
+            format!("remove-layer {shot}/{take}/{panel}/{layer}")
+        }
+        Op::MoveLayer {
+            shot,
+            take,
+            panel,
+            layer,
+            index,
+        } => {
+            format!("move-layer {shot}/{take}/{panel}/{layer} to {index}")
+        }
+        Op::UpdateLayer {
+            shot,
+            take,
+            panel,
+            layer,
+            ..
+        } => {
+            format!("update-layer {shot}/{take}/{panel}/{layer}")
+        }
+        Op::AddSticky { .. } => "note".into(),
+        Op::RemoveSticky { sticky } => format!("remove-note {sticky}"),
+        Op::MoveSticky { sticky, index } => format!("move-note {sticky} to {index}"),
+        Op::UpdateSticky { sticky, .. } => format!("update-note {sticky}"),
+        Op::AddClip { cut, .. } => format!("add-clip to {cut}"),
+        Op::RemoveClip { cut, clip } => format!("remove-clip {clip} from {cut}"),
+        Op::ReorderClip { cut, clip, index } => format!("reorder-clip {clip} in {cut} to {index}"),
+        Op::UpdateClip { cut, clip, .. } => format!("update-clip {clip} in {cut}"),
+        Op::AddCut { .. } => "add-cut".into(),
+        Op::UpdateCut { cut, .. } => format!("update-cut {cut}"),
+        Op::RemoveCut { cut } => format!("remove-cut {cut}"),
+        Op::SetActiveCut { cut } => match cut {
+            Some(cut) => format!("set-active-cut {cut}"),
+            None => "clear-active-cut".into(),
+        },
+        Op::MoveShotBetweenScenes { shot, scene, index } => {
+            format!("move-shot {shot} to {scene} at {index}")
+        }
+        Op::AddRef {
+            target, reference, ..
+        } => format!("add-ref {reference} to {target:?}"),
+        Op::RemoveRef { target, reference } => format!("remove-ref {reference} from {target:?}"),
+        Op::ResolveSticky { sticky } => format!("resolve {sticky}"),
+        Op::ReplySticky { sticky, .. } => format!("reply to {sticky}"),
+        Op::MoveNode { node, position } => match position {
+            Some(_) => format!("move-node {node}"),
+            None => format!("clear-node-position {node}"),
+        },
+        Op::RestoreChanges { .. } => "undo".into(),
     }
 }
 

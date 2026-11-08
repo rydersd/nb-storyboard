@@ -183,6 +183,10 @@ pub enum Op {
         name: String,
         index: Option<usize>,
     },
+    UpdateCut {
+        cut: String,
+        patch: Patch,
+    },
     RemoveCut {
         cut: String,
     },
@@ -730,7 +734,7 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
                 speaker: String::new(),
                 camera: String::new(),
                 notes: String::new(),
-                duration: 1.0,
+                duration: 2.0,
                 status: "draft".into(),
                 selected_take: take_id.clone(),
                 takes: vec![Take {
@@ -1330,6 +1334,12 @@ fn execute(project: &mut Project, op: &Op, effect: &mut Effect) -> Result<(), Op
             effect.touch("cut/order");
             effect.touch("ids/cut");
             effect.created(id);
+        }
+        Op::UpdateCut { cut, patch } => {
+            patch_value(cut_mut(project, cut)?, patch, &["name"])?;
+            for key in patch.keys() {
+                effect.touch(format!("cut/{cut}/field/{key}"));
+            }
         }
         Op::RemoveCut { cut } => {
             if project.cuts.iter().any(|candidate| candidate.id != *cut && candidate.clips.iter().any(|clip| matches!(&clip.source, ClipSource::Cut(source) if source.cut == *cut))) { return Err(OpError::at(format!("cut.{cut}"), "cannot remove a cut used by another cut")); }

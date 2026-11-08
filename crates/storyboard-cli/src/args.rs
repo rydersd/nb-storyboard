@@ -5,341 +5,472 @@ use clap::{Args, Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     name = "storyboard",
-    about = "JSON command surface for storyboard projects",
+    about = "Create and edit a storyboard project",
     version
 )]
 pub struct Cli {
-    #[arg(long)]
-    pub author: Option<String>,
+    #[arg(long, global = true, help = "Print a readable table for show only")]
+    pub pretty: bool,
     #[command(subcommand)]
     pub command: Command,
 }
 
-#[derive(Args, Clone, Default)]
-pub struct WriteAuthor {
-    #[arg(long)]
+#[derive(Args, Clone)]
+pub struct WriteArgs {
+    #[arg(help = "Project folder")]
+    pub dir: PathBuf,
+    #[arg(long, help = "Version read before this edit")]
+    pub base_version: String,
+    #[arg(long, help = "Author: human or agent:NAME; falls back to NB_AUTHOR")]
     pub author: Option<String>,
+    #[arg(long, help = "Optional history note for this write")]
+    pub note: Option<String>,
 }
 
 #[derive(Subcommand)]
 pub enum Command {
-    #[command(about = "Create a storyboard project")]
+    #[command(about = "Create an empty project")]
     New(NewArgs),
-    #[command(about = "Describe a project")]
-    DescribeProject { dir: PathBuf },
-    #[command(about = "Describe a cut")]
-    DescribeCut {
+    #[command(about = "Add a scene")]
+    AddScene(AddSceneArgs),
+    #[command(about = "Add a shot with a take and blank panel")]
+    AddShot(AddShotArgs),
+    #[command(about = "Add a panel to a take")]
+    AddPanel(AddPanelArgs),
+    #[command(about = "Add a text layer")]
+    AddText(AddTextArgs),
+    #[command(about = "Add an image layer")]
+    AddImage(AddImageArgs),
+    #[command(about = "Copy a file into sources/")]
+    Import(ImportArgs),
+    #[command(about = "Scan source files and their uses")]
+    Sources {
+        #[arg(help = "Project folder")]
         dir: PathBuf,
-        #[arg(long)]
-        cut: Option<String>,
     },
-    #[command(about = "Describe a scene")]
-    DescribeScene { dir: PathBuf, scene: String },
-    #[command(about = "Describe a frame")]
-    DescribeFrame {
-        dir: PathBuf,
-        scene: String,
-        take: String,
-        keyframe: String,
-    },
-    #[command(about = "Render a frame to a PNG")]
-    FrameImage(FrameImageArgs),
-    #[command(about = "List and filter sticky notes")]
-    Stickies(StickiesArgs),
-    #[command(about = "Show commit history")]
+    #[command(about = "Add a take to a shot")]
+    AddTake(AddTakeArgs),
+    #[command(about = "Add a named alternative cut")]
+    AddCut(AddCutArgs),
+    #[command(about = "Rename a cut")]
+    UpdateCut(UpdateCutArgs),
+    #[command(about = "Remove a cut")]
+    RemoveCut(RemoveCutArgs),
+    #[command(about = "Add a shot or nested-cut clip")]
+    AddClip(AddClipArgs),
+    #[command(about = "Update a clip take or source")]
+    UpdateClip(UpdateClipArgs),
+    #[command(about = "Remove a clip")]
+    RemoveClip(RemoveClipArgs),
+    #[command(about = "Set a shot's story fields")]
+    SetShot(SetShotArgs),
+    #[command(about = "Move a shot to a scene")]
+    MoveShot(MoveShotArgs),
+    #[command(about = "Choose a shot's take")]
+    SelectTake(SelectTakeArgs),
+    #[command(about = "Set a clip's trim or fixed slot")]
+    Trim(TrimArgs),
+    #[command(about = "Undo your most recent commits")]
+    Undo(UndoArgs),
+    #[command(about = "Show local commit history")]
     History(HistoryArgs),
-    #[command(about = "Apply a JSON operation list")]
-    Apply(ApplyArgs),
-    #[command(about = "Resequence cut occurrences")]
-    Resequence(ResequenceArgs),
-    #[command(about = "Swap a scene occurrence take")]
-    SwapTake(SwapTakeArgs),
-    #[command(about = "Insert a scene occurrence after an occurrence or start")]
-    InsertSceneAfter(InsertSceneAfterArgs),
-    #[command(about = "Remove an occurrence")]
-    RemoveOccurrence(RemoveOccurrenceArgs),
-    #[command(about = "Create a branch cut")]
-    BranchCut(BranchCutArgs),
-    #[command(about = "Set a take text field")]
-    SetText(SetTextArgs),
-    #[command(about = "Patch a layer")]
-    SetLayer(SetLayerArgs),
-    #[command(about = "Add a layer")]
-    AddLayer(AddLayerArgs),
-    #[command(about = "Remove a layer")]
-    RemoveLayer(RemoveLayerArgs),
-    #[command(about = "Duplicate a take")]
-    DuplicateTake(DuplicateTakeArgs),
-    #[command(about = "Add or resolve a sticky note")]
-    Sticky {
-        #[command(subcommand)]
-        command: StickyCommand,
-    },
-    #[command(about = "List projects in a workspace")]
-    ListProjects { workspace: PathBuf },
-    #[command(about = "Run the storyboard MCP server on stdio")]
-    Mcp { workspace: PathBuf },
-}
-
-#[derive(Args)]
-pub struct FrameImageArgs {
-    pub dir: PathBuf,
-    pub scene: String,
-    pub take: String,
-    pub keyframe: String,
-    #[arg(long, default_value_t = 960)]
-    pub width: u32,
-    #[arg(long)]
-    pub out: Option<PathBuf>,
+    #[command(about = "Show the active sequence as a readable table")]
+    Show(ShowArgs),
+    #[command(about = "Render one panel to PNG")]
+    PanelImage(PanelImageArgs),
+    #[command(about = "Render a sequence contact sheet to PNG")]
+    CutSheet(CutSheetArgs),
+    #[command(about = "Add a sticky note")]
+    Note(NoteArgs),
+    #[command(about = "Reply to a sticky note")]
+    Reply(ReplyArgs),
+    #[command(about = "Resolve a sticky note")]
+    Resolve(ResolveArgs),
+    #[command(about = "List sticky notes")]
+    Notes(NotesArgs),
+    #[command(about = "Print public operation and layer shapes")]
+    Schema(SchemaArgs),
 }
 
 #[derive(Args)]
 pub struct NewArgs {
+    #[arg(help = "New project folder")]
     pub dir: PathBuf,
-    #[arg(long)]
+    #[arg(long, help = "Project title")]
     pub title: String,
-    #[arg(long, default_value_t = 24)]
+    #[arg(
+        long,
+        default_value_t = 24,
+        help = "Frames per second: 24, 25, 30, or 60"
+    )]
     pub fps: u32,
-    #[arg(long, default_value_t = 1440)]
+    #[arg(long, default_value_t = 1440, help = "Canvas width")]
     pub width: u32,
-    #[arg(long, default_value_t = 900)]
+    #[arg(long, default_value_t = 900, help = "Canvas height")]
     pub height: u32,
 }
 
 #[derive(Args)]
-pub struct StickiesArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub kind: Option<String>,
-    #[arg(long)]
-    pub author: Option<String>,
-    #[arg(long)]
-    pub pin: Option<String>,
-    #[arg(long, conflicts_with = "resolved")]
-    pub unresolved: bool,
-    #[arg(long, conflicts_with = "unresolved")]
-    pub resolved: bool,
+pub struct AddSceneArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Scene title")]
+    pub title: String,
+    #[arg(long, help = "Optional scene id")]
+    pub id: Option<String>,
+    #[arg(long, help = "Zero-based insertion index")]
+    pub index: Option<usize>,
 }
-
+#[derive(Args)]
+pub struct AddShotArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Owning scene id")]
+    pub scene: String,
+    #[arg(long, help = "Shot title")]
+    pub title: String,
+    #[arg(long, help = "Optional shot id")]
+    pub id: Option<String>,
+    #[arg(long, help = "Zero-based insertion index")]
+    pub index: Option<usize>,
+}
+#[derive(Args)]
+pub struct AddPanelArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Shot id")]
+    pub shot: Option<String>,
+    #[arg(long, help = "Take id")]
+    pub take: Option<String>,
+    #[arg(long, help = "Sequence position, optionally followed by /PANEL")]
+    pub at: Option<String>,
+    #[arg(long, help = "Optional panel id")]
+    pub id: Option<String>,
+    #[arg(long, help = "Seconds from shot start")]
+    pub time: Option<f64>,
+    #[arg(long, help = "Zero-based insertion index")]
+    pub index: Option<usize>,
+}
+#[derive(Args)]
+pub struct AddTextArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Shot id")]
+    pub shot: Option<String>,
+    #[arg(long, help = "Take id")]
+    pub take: Option<String>,
+    #[arg(long, help = "Panel id")]
+    pub panel: Option<String>,
+    #[arg(long, help = "Sequence position, optionally followed by /PANEL")]
+    pub at: Option<String>,
+    #[arg(long, help = "Text content")]
+    pub text: String,
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        allow_negative_numbers = true,
+        help = "Layer x"
+    )]
+    pub x: f64,
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        allow_negative_numbers = true,
+        help = "Layer y"
+    )]
+    pub y: f64,
+    #[arg(long, default_value_t = 400.0, help = "Layer width")]
+    pub width: f64,
+    #[arg(long, default_value_t = 100.0, help = "Layer height")]
+    pub height: f64,
+    #[arg(long, default_value_t = 32.0, help = "Font size")]
+    pub font_size: f64,
+    #[arg(long, default_value = "#000000", help = "CSS text color")]
+    pub color: String,
+}
+#[derive(Args)]
+pub struct AddImageArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Shot id")]
+    pub shot: Option<String>,
+    #[arg(long, help = "Take id")]
+    pub take: Option<String>,
+    #[arg(long, help = "Panel id")]
+    pub panel: Option<String>,
+    #[arg(long, help = "Sequence position, optionally followed by /PANEL")]
+    pub at: Option<String>,
+    #[arg(
+        long,
+        help = "Path below sources/, with or without the sources/ prefix"
+    )]
+    pub src: String,
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        allow_negative_numbers = true,
+        help = "Layer x"
+    )]
+    pub x: f64,
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        allow_negative_numbers = true,
+        help = "Layer y"
+    )]
+    pub y: f64,
+    #[arg(long, default_value_t = 400.0, help = "Layer width")]
+    pub width: f64,
+    #[arg(long, default_value_t = 300.0, help = "Layer height")]
+    pub height: f64,
+    #[arg(
+        long,
+        default_value = "contain",
+        help = "Image fit: contain, cover, or fill"
+    )]
+    pub fit: String,
+}
+#[derive(Args)]
+pub struct ImportArgs {
+    #[arg(help = "Project folder")]
+    pub dir: PathBuf,
+    #[arg(help = "File to copy")]
+    pub source: PathBuf,
+    #[arg(long, help = "Destination below sources/")]
+    pub destination: PathBuf,
+}
+#[derive(Args)]
+pub struct AddTakeArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Shot id")]
+    pub shot: String,
+    #[arg(long, help = "Take name")]
+    pub name: String,
+    #[arg(long, help = "Optional take id")]
+    pub id: Option<String>,
+    #[arg(long, help = "Zero-based insertion index")]
+    pub index: Option<usize>,
+}
+#[derive(Args)]
+pub struct AddCutArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Cut name")]
+    pub name: String,
+    #[arg(long, help = "Optional cut id")]
+    pub id: Option<String>,
+    #[arg(long, help = "Zero-based insertion index")]
+    pub index: Option<usize>,
+}
+#[derive(Args)]
+pub struct UpdateCutArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Cut id")]
+    pub cut: String,
+    #[arg(long, help = "New cut name")]
+    pub name: String,
+}
+#[derive(Args)]
+pub struct RemoveCutArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Cut id")]
+    pub cut: String,
+}
+#[derive(Args)]
+pub struct AddClipArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Owning cut id")]
+    pub cut: String,
+    #[arg(long, help = "Source shot id")]
+    pub shot: Option<String>,
+    #[arg(long, help = "Optional take id for a shot source")]
+    pub take: Option<String>,
+    #[arg(long = "nested-cut", help = "Source cut id")]
+    pub nested_cut: Option<String>,
+    #[arg(long, help = "Optional clip id")]
+    pub id: Option<String>,
+    #[arg(long, help = "Zero-based insertion index")]
+    pub index: Option<usize>,
+}
+#[derive(Args)]
+pub struct UpdateClipArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Owning cut id")]
+    pub cut: String,
+    #[arg(long, help = "Clip id")]
+    pub clip: String,
+    #[arg(long, help = "Take id for this shot clip")]
+    pub take: Option<String>,
+}
+#[derive(Args)]
+pub struct RemoveClipArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Owning cut id")]
+    pub cut: String,
+    #[arg(long, help = "Clip id")]
+    pub clip: String,
+}
+#[derive(Args)]
+pub struct SetShotArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Shot id")]
+    pub shot: String,
+    #[arg(long, help = "Shot title")]
+    pub title: Option<String>,
+    #[arg(long, help = "Action text")]
+    pub action: Option<String>,
+    #[arg(long, help = "Dialogue text")]
+    pub dialogue: Option<String>,
+    #[arg(long, help = "Speaker name")]
+    pub speaker: Option<String>,
+    #[arg(long, help = "Camera direction")]
+    pub camera: Option<String>,
+    #[arg(long, help = "Production notes")]
+    pub notes: Option<String>,
+    #[arg(long, help = "Duration in seconds")]
+    pub duration: Option<f64>,
+}
+#[derive(Args)]
+pub struct MoveShotArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Shot id")]
+    pub shot: String,
+    #[arg(long, help = "Destination scene id")]
+    pub scene: String,
+    #[arg(long, help = "Zero-based destination index")]
+    pub index: usize,
+}
+#[derive(Args)]
+pub struct SelectTakeArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Shot id")]
+    pub shot: String,
+    #[arg(long, help = "Take id")]
+    pub take: String,
+}
+#[derive(Args)]
+pub struct TrimArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Cut id")]
+    pub cut: String,
+    #[arg(long, help = "Clip id")]
+    pub clip: String,
+    #[arg(long, help = "First frame, inclusive")]
+    pub r#in: Option<u64>,
+    #[arg(long, help = "End frame, exclusive")]
+    pub out: Option<u64>,
+    #[arg(long, help = "Fixed clip slot length in frames")]
+    pub slot: Option<u64>,
+}
+#[derive(Args)]
+pub struct UndoArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, default_value_t = 1, help = "Number of your commits to undo")]
+    pub steps: usize,
+}
 #[derive(Args)]
 pub struct HistoryArgs {
+    #[arg(help = "Project folder")]
     pub dir: PathBuf,
-    #[arg(short = 'n', default_value_t = 20)]
+    #[arg(short = 'n', long, default_value_t = 20, help = "Maximum records")]
     pub limit: usize,
-    #[arg(long)]
+    #[arg(long, help = "Include operations and inverses")]
     pub full: bool,
 }
-
 #[derive(Args)]
-pub struct ApplyArgs {
+pub struct ShowArgs {
+    #[arg(help = "Project folder")]
     pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long)]
-    pub ops: Option<PathBuf>,
-    #[arg(long)]
-    pub ops_json: Option<String>,
+    #[arg(long, help = "Cut id instead of the active sequence")]
+    pub cut: Option<String>,
+}
+#[derive(Args)]
+pub struct PanelImageArgs {
+    #[arg(help = "Project folder")]
+    pub dir: PathBuf,
+    #[arg(long, help = "Shot id")]
+    pub shot: Option<String>,
+    #[arg(long, help = "Take id")]
+    pub take: Option<String>,
+    #[arg(long, help = "Panel id")]
+    pub panel: Option<String>,
+    #[arg(long, help = "Sequence position, optionally followed by /PANEL")]
+    pub at: Option<String>,
+    #[arg(long, default_value_t = 960, help = "Output width")]
+    pub width: u32,
+    #[arg(long, default_value = "stage", help = "Render mode: stage or board")]
+    pub mode: String,
+    #[arg(long, help = "PNG output path")]
+    pub out: Option<PathBuf>,
+}
+#[derive(Args)]
+pub struct CutSheetArgs {
+    #[arg(help = "Project folder")]
+    pub dir: PathBuf,
+    #[arg(long, help = "Cut id instead of the active sequence")]
+    pub cut: Option<String>,
+    #[arg(long, default_value_t = 1200, help = "Output width")]
+    pub width: u32,
+    #[arg(long, help = "PNG output path")]
+    pub out: PathBuf,
+}
+#[derive(Args)]
+pub struct NoteArgs {
     #[command(flatten)]
-    pub write_author: WriteAuthor,
-}
-
-#[derive(Args)]
-pub struct ResequenceArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long)]
-    pub cut: String,
-    #[arg(required = true)]
-    pub occurrences: Vec<String>,
-    #[command(flatten)]
-    pub write_author: WriteAuthor,
-}
-
-#[derive(Args)]
-pub struct SwapTakeArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long)]
-    pub cut: String,
-    #[arg(long)]
-    pub occurrence: String,
-    #[arg(long)]
-    pub take: String,
-    #[command(flatten)]
-    pub write_author: WriteAuthor,
-}
-
-#[derive(Args)]
-pub struct InsertSceneAfterArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long)]
-    pub cut: String,
-    #[arg(long)]
-    pub after: String,
-    #[arg(long)]
-    pub scene: String,
-    #[arg(long)]
-    pub take: String,
-    #[command(flatten)]
-    pub write_author: WriteAuthor,
-}
-
-#[derive(Args)]
-pub struct RemoveOccurrenceArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long)]
-    pub cut: String,
-    #[arg(long)]
-    pub occurrence: String,
-    #[command(flatten)]
-    pub write_author: WriteAuthor,
-}
-
-#[derive(Args)]
-pub struct BranchCutArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long)]
-    pub from: String,
-    #[arg(long)]
-    pub id: String,
-    #[arg(long)]
-    pub name: String,
-    #[command(flatten)]
-    pub write_author: WriteAuthor,
-}
-
-#[derive(Args)]
-pub struct SetTextArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long)]
-    pub scene: String,
-    #[arg(long)]
-    pub take: String,
-    #[arg(long)]
-    pub field: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub value: String,
-    #[command(flatten)]
-    pub write_author: WriteAuthor,
-}
-
-#[derive(Args)]
-pub struct SetLayerArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long)]
-    pub scene: String,
-    #[arg(long)]
-    pub take: String,
-    #[arg(long)]
-    pub keyframe: String,
-    #[arg(long)]
-    pub layer: String,
-    #[arg(long)]
-    pub patch: String,
-    #[command(flatten)]
-    pub write_author: WriteAuthor,
-}
-
-#[derive(Args)]
-pub struct AddLayerArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long)]
-    pub scene: String,
-    #[arg(long)]
-    pub take: String,
-    #[arg(long)]
-    pub keyframe: String,
-    #[arg(long)]
-    pub index: usize,
-    #[arg(long)]
-    pub layer: String,
-    #[command(flatten)]
-    pub write_author: WriteAuthor,
-}
-
-#[derive(Args)]
-pub struct RemoveLayerArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long)]
-    pub scene: String,
-    #[arg(long)]
-    pub take: String,
-    #[arg(long)]
-    pub keyframe: String,
-    #[arg(long)]
-    pub layer: String,
-    #[command(flatten)]
-    pub write_author: WriteAuthor,
-}
-
-#[derive(Args)]
-pub struct DuplicateTakeArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long)]
-    pub scene: String,
-    #[arg(long)]
-    pub take: String,
-    #[arg(long)]
-    pub id: String,
-    #[arg(long)]
-    pub name: String,
-    #[command(flatten)]
-    pub write_author: WriteAuthor,
-}
-
-#[derive(Subcommand)]
-pub enum StickyCommand {
-    #[command(about = "Add a sticky note")]
-    Add(StickyAddArgs),
-    #[command(about = "Resolve a sticky note")]
-    Resolve(StickyResolveArgs),
-}
-
-#[derive(Args)]
-pub struct StickyAddArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    #[arg(long, allow_hyphen_values = true)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Sticky text")]
     pub text: String,
-    #[arg(long, default_value = "note")]
+    #[arg(long, default_value = "note", help = "Kind: note, todo, or question")]
     pub kind: String,
-    #[arg(long)]
-    pub pin: Option<String>,
-    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
-    pub x: f64,
-    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
-    pub y: f64,
-    #[command(flatten)]
-    pub write_author: WriteAuthor,
+    #[arg(long, default_value = "none", help = "Pin text, such as shot:shot-1")]
+    pub pin: String,
 }
-
 #[derive(Args)]
-pub struct StickyResolveArgs {
-    pub dir: PathBuf,
-    #[arg(long)]
-    pub base: String,
-    pub id: String,
-    #[arg(long, allow_hyphen_values = true)]
-    pub answer: Option<String>,
+pub struct ReplyArgs {
     #[command(flatten)]
-    pub write_author: WriteAuthor,
+    pub write: WriteArgs,
+    #[arg(long, help = "Sticky id to reply to")]
+    pub sticky: String,
+    #[arg(long, help = "Reply text")]
+    pub text: String,
+    #[arg(long, default_value = "note", help = "Kind: note, todo, or question")]
+    pub kind: String,
+}
+#[derive(Args)]
+pub struct ResolveArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Sticky id")]
+    pub sticky: String,
+}
+#[derive(Args)]
+pub struct NotesArgs {
+    #[arg(help = "Project folder")]
+    pub dir: PathBuf,
+    #[arg(long, help = "Kind: note, todo, or question")]
+    pub kind: Option<String>,
+    #[arg(long, help = "Author: human or agent:NAME")]
+    pub author: Option<String>,
+    #[arg(long, help = "Pin text, such as shot:shot-1")]
+    pub pin: Option<String>,
+    #[arg(long, help = "Only resolved notes")]
+    pub resolved: bool,
+    #[arg(long, help = "Only unresolved notes")]
+    pub unresolved: bool,
+}
+#[derive(Args)]
+pub struct SchemaArgs {
+    #[arg(help = "Optional snake_case operation name")]
+    pub op: Option<String>,
 }
