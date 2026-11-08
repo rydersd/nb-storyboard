@@ -101,7 +101,7 @@ fn assert_refuses_without_overwrite(command: &mut Command, project: &Path) {
 fn cli_walkthrough_builds_four_shots_without_json() {
     let (workspace, dir, mut version) = new_project();
     let added_scene = write(&dir, &version, &["add-scene", "--title", "Opening"]);
-    assert_eq!(added_scene["ids"]["scene"], "scene-1");
+    assert_eq!(added_scene["ids"], serde_json::json!(["scene-1"]));
     version = added_scene["version"].as_str().expect("version").into();
     for title in ["Arrival", "Question", "Decision", "Exit"] {
         version = write_version(
@@ -592,7 +592,7 @@ fn cli_write_summaries_name_each_requested_operation() {
     let note = write(&dir, &version, &["note", "--text", "Check doorway"]);
     assert!(note["summary"].as_str().expect("summary").contains("note"));
     version = note["version"].as_str().expect("version").into();
-    let sticky = note["ids"]["sticky"].as_str().expect("sticky").to_owned();
+    let sticky = note["ids"][0].as_str().expect("sticky").to_owned();
     let reply = write(
         &dir,
         &version,
@@ -769,7 +769,7 @@ fn cli_import_sources_notes_reply_resolve_move_shot_and_history_succeed() {
         &["note", "--text", "Check doorway", "--pin", "shot:shot-1"],
     );
     version = noted["version"].as_str().expect("version").into();
-    let sticky = noted["ids"]["sticky"].as_str().expect("sticky").to_owned();
+    let sticky = noted["ids"][0].as_str().expect("sticky").to_owned();
     version = write_version(
         &dir,
         &version,
@@ -790,8 +790,63 @@ fn cli_import_sources_notes_reply_resolve_move_shot_and_history_succeed() {
 fn cli_write_results_include_new_ids_and_version() {
     let (_workspace, dir, version) = new_project();
     let result = write(&dir, &version, &["add-scene", "--title", "Opening"]);
-    assert_eq!(result["ids"]["scene"], "scene-1");
+    assert_eq!(result["ids"], serde_json::json!(["scene-1"]));
     assert_eq!(result["version"].as_str().map(str::len), Some(64));
+}
+
+#[test]
+fn cli_write_reports_every_created_id() {
+    let (_workspace, dir, version) = new_project();
+    let version = write_version(&dir, &version, &["add-scene", "--title", "Opening"]);
+    let result = write(
+        &dir,
+        &version,
+        &["add-shot", "--scene", "scene-1", "--title", "Arrival"],
+    );
+    assert_eq!(
+        result["ids"],
+        serde_json::json!(["panel-1", "shot-1", "take-1"])
+    );
+}
+
+#[test]
+fn cli_render_refuses_sibling_project() {
+    let workspace = TempDir::new().expect("workspace");
+    let project = workspace.path().join("story");
+    let sibling = workspace.path().join("sibling");
+    let created = json(storyboard().args([
+        "new",
+        project.to_str().expect("UTF-8 project"),
+        "--title",
+        "Story",
+    ]));
+    let sibling_created = json(storyboard().args([
+        "new",
+        sibling.to_str().expect("UTF-8 sibling"),
+        "--title",
+        "Sibling",
+    ]));
+    let version = add_opening_shot(
+        &project,
+        created["version"].as_str().expect("project version"),
+    );
+    let sibling_document = sibling.join("project.json");
+    let before = fs::read(&sibling_document).expect("sibling document");
+    let result = error(storyboard().args([
+        "panel-image",
+        project.to_str().expect("UTF-8 project"),
+        "--at",
+        "1",
+        "--out",
+        sibling_document.to_str().expect("UTF-8 sibling document"),
+    ]));
+    assert_eq!(result["error"]["kind"], "validation");
+    assert_eq!(
+        fs::read(sibling.join("project.json")).expect("sibling document"),
+        before
+    );
+    assert_eq!(version.len(), 64);
+    assert!(sibling_created["version"].is_string());
 }
 
 #[test]

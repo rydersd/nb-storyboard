@@ -16,8 +16,20 @@ pub struct Mcp {
 
 impl Mcp {
     pub fn start(workspace: &std::path::Path, client_name: &str) -> Self {
-        let mut child = Command::new(cargo_bin("storyboard"))
-            .args(["mcp", workspace.to_str().expect("UTF-8 workspace")])
+        Self::start_in(workspace, client_name, None)
+    }
+
+    pub fn start_in(
+        workspace: &std::path::Path,
+        client_name: &str,
+        current_dir: Option<&std::path::Path>,
+    ) -> Self {
+        let mut command = Command::new(cargo_bin("storyboard"));
+        command.args(["mcp", workspace.to_str().expect("UTF-8 workspace")]);
+        if let Some(current_dir) = current_dir {
+            command.current_dir(current_dir);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
