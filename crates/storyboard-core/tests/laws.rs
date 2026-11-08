@@ -984,6 +984,7 @@ proptest! {
         generated in project_strategy(),
         title in "[A-Za-z0-9 ]{1,20}",
         color in prop::sample::select(vec!["#000000", "#123456", "white", "red"]),
+        undecodable in prop::collection::vec(any::<u8>(), 1..64),
     ) {
         let mut project = generated.project;
         let shot = first_shot(&project);
@@ -1013,6 +1014,53 @@ proptest! {
         }
         prop_assert!(validate(&project).is_empty());
         let root = tempfile::tempdir().expect("render root");
+        let sources = root.path().join("sources");
+        std::fs::create_dir(&sources).expect("drawable sources");
+        let random_src = format!("sources/random-{:016x}.png", generated.token);
+        let truncated_src = format!("sources/truncated-{:016x}.png", generated.token);
+        let mut random_bytes = b"not a png: ".to_vec();
+        random_bytes.extend_from_slice(&undecodable);
+        std::fs::write(root.path().join(&random_src), random_bytes)
+            .expect("random undecodable PNG");
+        let complete_png = sources.join(format!("complete-{:016x}.png", generated.token));
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([12, 34, 56, 255]))
+            .save(&complete_png)
+            .expect("real PNG fixture");
+        let mut truncated_png = std::fs::read(&complete_png).expect("real PNG bytes");
+        truncated_png.truncate(truncated_png.len() / 2);
+        std::fs::write(root.path().join(&truncated_src), truncated_png)
+            .expect("truncated PNG fixture");
+
+        let target_shot = first_shot(&project);
+        let target_take = first_take(&project);
+        let target_panel = first_panel(&project);
+        let panel = project.scenes.iter_mut()
+            .flat_map(|scene| &mut scene.shots)
+            .find(|shot| shot.id == target_shot)
+            .expect("drawable shot")
+            .takes.iter_mut()
+            .find(|take| take.id == target_take)
+            .expect("drawable take")
+            .panels.iter_mut()
+            .find(|panel| panel.id == target_panel)
+            .expect("drawable panel");
+        for (suffix, src) in [
+            ("no-src", None),
+            ("missing", Some("sources/missing-drawable.png".to_owned())),
+            ("random", Some(random_src)),
+            ("truncated", Some(truncated_src)),
+        ] {
+            panel.layers.push(serde_json::from_value(json!({
+                "id": generated_id("layer", generated.token, suffix),
+                "type": "image",
+                "x": 0.0,
+                "y": 0.0,
+                "width": 24.0,
+                "height": 24.0,
+                "src": src,
+                "fit": "contain"
+            })).expect("drawable fault layer"));
+        }
         let mut rendered_panels = 0usize;
         for scene in &project.scenes {
             for shot in &scene.shots {
@@ -1028,6 +1076,17 @@ proptest! {
                             RenderMode::Stage,
                         );
                         prop_assert!(rendered.is_ok(), "accepted panel failed to render: {rendered:?}");
+                        if panel.id == target_panel {
+                            let warnings = &rendered.as_ref().expect("checked render").warnings;
+                            prop_assert!(
+                                warnings.iter().any(|warning| warning.message == "image layer has no source"),
+                                "no-src image did not produce a warning: {warnings:?}"
+                            );
+                            prop_assert!(
+                                warnings.iter().filter(|warning| warning.message.contains("could not decode source")).count() >= 3,
+                                "missing and undecodable images did not all produce warnings: {warnings:?}"
+                            );
+                        }
                         rendered_panels += 1;
                     }
                 }

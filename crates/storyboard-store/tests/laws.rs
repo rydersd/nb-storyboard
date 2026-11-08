@@ -252,6 +252,8 @@ proptest! {
         first in "[A-Za-z0-9]{1,12}",
         second in "[A-Za-z0-9]{1,12}",
         overlaps in any::<bool>(),
+        bob_adds in any::<bool>(),
+        alice_adds in any::<bool>(),
     ) {
         let directory = generated_project(&generated.project);
         let initial = open(directory.path()).expect("initial open").version;
@@ -285,6 +287,70 @@ proptest! {
             prop_assert!(rebased.rebased);
             prop_assert_eq!(&shot_b.title, &second_title);
         }
+
+        let directory = generated_project(&generated.project);
+        let mut order_base = open(directory.path()).expect("order base").version;
+        if generated.project.scenes.len() == 1 {
+            order_base = commit(
+                directory.path(),
+                &order_base,
+                vec![add_scene(
+                    &format!("scene-{:016x}-order-seed", generated.token),
+                    "Order seed",
+                )],
+                Author::Human,
+                None,
+            )
+            .expect("seed a second scene")
+            .version;
+        }
+        let ordered = open(directory.path()).expect("seeded order project");
+        let first_scene = ordered.project.scenes[0].id.clone();
+        let last_scene = ordered.project.scenes.last().expect("last scene").id.clone();
+        let bob_id = format!("scene-{:016x}-bob-order", generated.token);
+        let bob_order = if bob_adds {
+            Op::AddScene {
+                id: Some(bob_id),
+                title: "Bob order".into(),
+                index: Some(0),
+            }
+        } else {
+            Op::MoveScene {
+                scene: last_scene,
+                index: 0,
+            }
+        };
+        let alice_order = if alice_adds {
+            Op::AddScene {
+                id: Some(format!("scene-{:016x}-alice-order", generated.token)),
+                title: "Alice order".into(),
+                index: Some(0),
+            }
+        } else {
+            Op::MoveScene {
+                scene: first_scene,
+                index: 0,
+            }
+        };
+        commit(
+            directory.path(),
+            &order_base,
+            vec![bob_order],
+            agent("bob"),
+            None,
+        )
+        .expect("Bob order edit");
+        let stale_order = commit(
+            directory.path(),
+            &order_base,
+            vec![alice_order],
+            agent("alice"),
+            None,
+        );
+        prop_assert!(
+            matches!(stale_order, Err(CommitError::Conflict { .. })),
+            "Alice's stale scene-order edit landed over Bob's order intent: {stale_order:?}"
+        );
     }
 
     #[test]
