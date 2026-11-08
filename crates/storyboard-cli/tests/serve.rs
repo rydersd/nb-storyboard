@@ -339,6 +339,26 @@ fn serve_renders_panels_and_reuses_the_render() {
 }
 
 #[test]
+fn serve_board_render_changes_when_earlier_shot_duration_changes() {
+    let served = serve();
+    let path = "/api/panel.png?project=night&shot=shot-2&width=480&mode=board";
+    let (status, _, before) = request(served.port, "GET", path, &[], None);
+    assert_eq!(status, 200);
+
+    let (status, result) = post_json(
+        served.port,
+        "/api/commit",
+        &json!({"project": "night", "base_version": version(&served.project), "ops": [
+            {"update_shot": {"shot": "shot-1", "patch": {"duration": 8.0}}}
+        ]}),
+    );
+    assert_eq!(status, 200, "{result}");
+    let (status, _, after) = request(served.port, "GET", path, &[], None);
+    assert_eq!(status, 200);
+    assert!(before != after, "board caption must show the new start frame");
+}
+
+#[test]
 fn serve_pushes_an_agent_cli_write_to_the_page_within_two_seconds() {
     let served = serve();
     let mut stream = TcpStream::connect(("127.0.0.1", served.port)).expect("connect");
