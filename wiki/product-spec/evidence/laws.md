@@ -1,7 +1,7 @@
 # Law mutation evidence
 
-Task 8-fix2 re-ran every mutation from `rev-8b-result.md` against the recursive
-project generator. Each mutation was applied locally, killed by the named law,
+Task 8-fix3 re-ran every mutation from `rev-8c-result.md` against the recursive
+project generator. Each mutation was applied locally, checked by the named law,
 and reverted before the next row. `PROPTEST_RNG_SEED` values identify the
 reproduction run; deterministic cases do not need a seed.
 
@@ -10,9 +10,19 @@ shot, 1–3 panels per take, and 0–4 layers selected from image, text, solid, 
 box kinds. It adds stickies pinned at every supported level plus replies, 0–3
 acyclic cuts whose clips use shot and earlier-cut sources, unknown fields, and
 random ids. Operations select generated ids, with a 1-in-17 missing-id case.
-Core and store property laws consume this same generator. Four cases per
-property keep the debug law binaries bounded; the focused clean run executed
-core in 4.98 s and store in 4.92 s (9.90 s test time total, below two minutes).
+Core and store property laws consume this same generator. Every property now
+runs exactly 18 generated cases. The previous `with_cases(4)` runs visibly ran
+six store cases because Proptest's source-parallel failure persistence replayed
+the two hashes in `laws.proptest-regressions` before the four newly generated
+cases. The law configs now set `failure_persistence: None`, so the configured
+case count is the real case count.
+
+With no other Cargo or Rust build running, the 18-case debug law command took
+54.17 s wall time: core 35.05 s and store 15.96 s (51.01 s test time). Nineteen
+cases took 62.60 s wall time: core 43.67 s and store 17.00 s (60.67 s test
+time). Eighteen is therefore the largest measured count below the 60 s debug
+test-time ceiling on this machine; the requested 24–32 target is not feasible
+with the current inverse generator.
 
 | # | Law / test | Mutation | Failing case | Result |
 | --- | --- | --- | --- | --- |
@@ -30,10 +40,15 @@ core in 4.98 s and store in 4.92 s (9.90 s test time total, below two minutes).
 | 12 | Determinism — `law_determinism_cyclic_compile_terminates` | Spin while compiling an active cyclic cut. | Deterministic worker exceeded the two-second deadline and was killed by the parent. | killed |
 | 13 | Containment — `law_containment_cache_put_creates_missing_cache` | Require `.cache` to exist before `cache_put`. | Deterministic fresh directory failed with `No such file or directory`. | killed |
 | 14 | No lost work — `law_store_sequences_commit_undo_and_concurrent` | Find the first matching history version instead of the newest. | Seed `814`; generated commit/undo history falsely conflicted on a disjoint concurrent commit. | killed |
-| 15 | No lost work — single- and multi-step undo overlap laws | Remove the undo overlap guard. | Seed `815`; `alice_title = "pD8iTlQ"`, `bob_title = "7vaJ8"`; both one-step and two-step undo overwrote Bob's later overlapping value. | killed |
+| 15 | No lost work — single- and multi-step undo overlap laws | Remove the undo overlap guard. | Seed `815`; after Bob undid his shot edit, both one-step and two-step Alice undo erased Carol's later scene title. | killed |
 | 16 | No lost work — `law_no_lost_work_checks_every_intervening_commit` | Check only the newest intervening commit during stale rebase. | Seed `816`; four intervening commits, overlap selector `8535313051937429936`. An earlier overlap was missed and the stale write landed. | killed |
+| 17 | No lost work — single- and multi-step undo overlap laws | Let undo select any author's commit. | Seed `818`; Alice's undo selected and erased Carol's later scene edit. | killed |
+| 18 | No lost work — `law_no_lost_work_external_edit_has_real_footprints` | Skip hand-edit records while collecting intervening footprints. | Deterministic overlapping stale scene edit landed over the hand edit. | killed |
+| 19 | No lost work — store law suite | Treat an unknown base as an empty intervening history. | The following history-reach check still returns a conflict because an empty record list cannot end at the on-disk version. The complete store law binary passed 13 tests with 1 helper ignored. | equivalent |
+| 20 | No lost work — single- and multi-step undo overlap laws | Let an undo cancellation match any earlier non-undo record by replacing the target-version check with `(true || ...)`. | Seed `817`; `alice_title = "C8e165U2x59"`, `bob_title = "pMMD"`, `carol_title = "NfjPOZ7"`. Alice's undo landed and erased Carol's title after Bob undid his disjoint shot edit. | killed |
 
-The two former survivors are now direct law failures: undo is checked in both
-single- and multi-step histories, and stale rebases place the overlap at every
-position across two to four intervening commits. The mutation run left no
-production changes behind.
+All 19 non-equivalent mutations are direct law failures at the 18-case
+configuration. Row 19 remains equivalent for the same reason recorded by the
+reviewer; adding an assertion for a particular conflict wording would exceed
+the spec without changing behavior. The mutation run left no production
+changes behind.

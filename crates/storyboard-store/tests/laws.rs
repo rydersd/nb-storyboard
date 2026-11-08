@@ -159,7 +159,11 @@ fn assert_undo_with_cancelled_intervening_commit_preserves_later_work(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(4))]
+    #![proptest_config(ProptestConfig {
+        cases: 18,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn law_no_lost_work_single_step_undo_preserves_intervening_overlap(
@@ -574,7 +578,11 @@ fn law_containment_cache_put_creates_missing_cache() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(4))]
+    #![proptest_config(ProptestConfig {
+        cases: 18,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn law_store_sequences_commit_undo_and_concurrent(
