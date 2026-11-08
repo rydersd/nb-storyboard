@@ -91,7 +91,10 @@ fn assert_refuses_without_overwrite(command: &mut Command, project: &Path) {
         "render unexpectedly succeeded: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert_eq!(fs::read(project).expect("read project after rejection"), before);
+    assert_eq!(
+        fs::read(project).expect("read project after rejection"),
+        before
+    );
 }
 
 #[test]
@@ -410,9 +413,11 @@ fn cli_pretty_show_includes_stickies_and_cut_positions() {
 fn cli_pretty_help_says_show_only() {
     let output = storyboard().args(["--help"]).output().expect("help");
     assert!(output.status.success());
-    assert!(String::from_utf8(output.stdout)
-        .expect("UTF-8 help")
-        .contains("show only"));
+    assert!(
+        String::from_utf8(output.stdout)
+            .expect("UTF-8 help")
+            .contains("show only")
+    );
 }
 
 #[test]
@@ -531,44 +536,102 @@ fn cli_write_summaries_name_each_requested_operation() {
     let (_workspace, dir, version) = new_project();
     let mut version = version;
     let add_scene = write(&dir, &version, &["add-scene", "--title", "Opening"]);
-    assert!(add_scene["summary"].as_str().expect("summary").contains("add-scene"));
+    assert!(
+        add_scene["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("add-scene")
+    );
     version = add_scene["version"].as_str().expect("version").into();
     let add_second_scene = write(&dir, &version, &["add-scene", "--title", "Ending"]);
-    version = add_second_scene["version"].as_str().expect("version").into();
+    version = add_second_scene["version"]
+        .as_str()
+        .expect("version")
+        .into();
     let add_shot = write(
         &dir,
         &version,
         &["add-shot", "--scene", "scene-1", "--title", "Arrival"],
     );
-    assert!(add_shot["summary"].as_str().expect("summary").contains("add-shot"));
+    assert!(
+        add_shot["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("add-shot")
+    );
     version = add_shot["version"].as_str().expect("version").into();
-    let add_image = write(&dir, &version, &["add-image", "--at", "1", "--src", "art/red.png"]);
-    assert!(add_image["summary"].as_str().expect("summary").contains("add-image"));
+    let add_image = write(
+        &dir,
+        &version,
+        &["add-image", "--at", "1", "--src", "art/red.png"],
+    );
+    assert!(
+        add_image["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("add-image")
+    );
     version = add_image["version"].as_str().expect("version").into();
-    version = write_version(&dir, &version, &["add-take", "--shot", "shot-1", "--name", "Alt"]);
+    version = write_version(
+        &dir,
+        &version,
+        &["add-take", "--shot", "shot-1", "--name", "Alt"],
+    );
     let select = write(
         &dir,
         &version,
         &["select-take", "--shot", "shot-1", "--take", "take-2"],
     );
-    assert!(select["summary"].as_str().expect("summary").contains("select-take"));
+    assert!(
+        select["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("select-take")
+    );
     version = select["version"].as_str().expect("version").into();
     let note = write(&dir, &version, &["note", "--text", "Check doorway"]);
     assert!(note["summary"].as_str().expect("summary").contains("note"));
     version = note["version"].as_str().expect("version").into();
     let sticky = note["ids"]["sticky"].as_str().expect("sticky").to_owned();
-    let reply = write(&dir, &version, &["reply", "--sticky", &sticky, "--text", "Will do"]);
-    assert!(reply["summary"].as_str().expect("summary").contains("reply"));
+    let reply = write(
+        &dir,
+        &version,
+        &["reply", "--sticky", &sticky, "--text", "Will do"],
+    );
+    assert!(
+        reply["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("reply")
+    );
     version = reply["version"].as_str().expect("version").into();
     let resolve = write(&dir, &version, &["resolve", "--sticky", &sticky]);
-    assert!(resolve["summary"].as_str().expect("summary").contains("resolve"));
+    assert!(
+        resolve["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("resolve")
+    );
     version = resolve["version"].as_str().expect("version").into();
     let moved = write(
         &dir,
         &version,
-        &["move-shot", "--shot", "shot-1", "--scene", "scene-2", "--index", "0"],
+        &[
+            "move-shot",
+            "--shot",
+            "shot-1",
+            "--scene",
+            "scene-2",
+            "--index",
+            "0",
+        ],
     );
-    assert!(moved["summary"].as_str().expect("summary").contains("move-shot"));
+    assert!(
+        moved["summary"]
+            .as_str()
+            .expect("summary")
+            .contains("move-shot")
+    );
 }
 
 #[test]
@@ -576,22 +639,51 @@ fn cli_parse_errors_preserve_clap_usage_when_base_version_was_supplied() {
     let (_workspace, dir, version) = new_project();
     for args in [
         vec![
-            "add-shot", dir.to_str().expect("UTF-8 path"), "--base-version", &version, "--author",
-            "human", "--scene", "scene-1", "--titel", "Arrival",
+            "add-shot",
+            dir.to_str().expect("UTF-8 path"),
+            "--base-version",
+            &version,
+            "--author",
+            "human",
+            "--scene",
+            "scene-1",
+            "--titel",
+            "Arrival",
         ],
         vec![
-            "add-shot", dir.to_str().expect("UTF-8 path"), "--base-version", &version, "--author",
-            "human", "--title", "Arrival",
+            "add-shot",
+            dir.to_str().expect("UTF-8 path"),
+            "--base-version",
+            &version,
+            "--author",
+            "human",
+            "--title",
+            "Arrival",
         ],
         vec![
-            "set-shot", dir.to_str().expect("UTF-8 path"), "--base-version", &version, "--author",
-            "human", "--shot", "shot-1", "--duration", "-1",
+            "set-shot",
+            dir.to_str().expect("UTF-8 path"),
+            "--base-version",
+            &version,
+            "--author",
+            "human",
+            "--shot",
+            "shot-1",
+            "--duration",
+            "-1",
         ],
     ] {
         let result = error(storyboard().args(args));
         assert_eq!(result["error"]["kind"], "usage");
-        assert_ne!(result["error"]["message"], "a write requires --base-version");
-        assert!(result["error"]["hint"].as_str().is_some_and(|hint| !hint.is_empty()));
+        assert_ne!(
+            result["error"]["message"],
+            "a write requires --base-version"
+        );
+        assert!(
+            result["error"]["hint"]
+                .as_str()
+                .is_some_and(|hint| !hint.is_empty())
+        );
     }
 }
 

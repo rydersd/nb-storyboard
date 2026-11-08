@@ -30,16 +30,7 @@ pub fn run(command: Command) -> Result<Value, ApiError> {
                 index: a.index,
             },
         ),
-        Command::AddPanel(a) => write(
-            &a.write,
-            Op::AddPanel {
-                shot: a.shot,
-                take: a.take,
-                id: a.id,
-                time: a.time,
-                index: a.index,
-            },
-        ),
+        Command::AddPanel(a) => add_panel(a),
         Command::AddText(a) => add_layer(
             a.write,
             a.shot,
@@ -225,6 +216,37 @@ fn write(write: &WriteArgs, op: Op) -> Result<Value, ApiError> {
         vec![op],
         ops_api::author(write.author.clone())?,
         write.note.clone(),
+    )
+}
+
+fn add_panel(args: AddPanelArgs) -> Result<Value, ApiError> {
+    let (shot, take) = match (args.at.as_deref(), args.shot, args.take) {
+        (Some(at), None, None) => {
+            let loaded = open(&args.write.dir)?;
+            let (shot, take, _) = ops_api::target(&loaded.project, None, None, None, Some(at))?;
+            (shot, take)
+        }
+        (Some(_), _, _) => {
+            return Err(ops_api::validation(
+                "--at cannot be combined with --shot or --take",
+            ));
+        }
+        (None, Some(shot), Some(take)) => (shot, take),
+        (None, _, _) => {
+            return Err(ops_api::validation(
+                "provide --shot and --take, or provide --at",
+            ));
+        }
+    };
+    write(
+        &args.write,
+        Op::AddPanel {
+            shot,
+            take,
+            id: args.id,
+            time: args.time,
+            index: args.index,
+        },
     )
 }
 

@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand};
     version
 )]
 pub struct Cli {
-    #[arg(long, global = true, help = "Print readable text for people")]
+    #[arg(long, global = true, help = "Print a readable table for show only")]
     pub pretty: bool,
     #[command(subcommand)]
     pub command: Command,
@@ -139,9 +139,11 @@ pub struct AddPanelArgs {
     #[command(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Shot id")]
-    pub shot: String,
+    pub shot: Option<String>,
     #[arg(long, help = "Take id")]
-    pub take: String,
+    pub take: Option<String>,
+    #[arg(long, help = "Sequence position, optionally followed by /PANEL")]
+    pub at: Option<String>,
     #[arg(long, help = "Optional panel id")]
     pub id: Option<String>,
     #[arg(long, help = "Seconds from shot start")]

@@ -16,6 +16,7 @@ use crate::args::{CutSheetArgs, PanelImageArgs};
 #[derive(Debug)]
 pub enum ApiError {
     MissingBaseVersion,
+    Usage { message: String },
     Validation { message: String, valid: Vec<String> },
     Op(OpError),
     Commit(CommitError),
@@ -297,7 +298,7 @@ pub fn show(dir: &Path, cut: Option<&str>) -> Result<Value, ApiError> {
         .map(|warning| json!({"field": warning.field, "message": warning.message}))
         .collect();
     Ok(
-        json!({"version": loaded.version, "frames": sequence.frames, "scenes": scenes, "shots": shots, "warnings": warnings}),
+        json!({"version": loaded.version, "cut": cut, "frames": sequence.frames, "scenes": scenes, "shots": shots, "stickies": loaded.project.stickies, "positions": loaded.project.layout.positions, "warnings": warnings}),
     )
 }
 
@@ -379,6 +380,7 @@ pub fn schema(op: Option<&str>) -> Result<Value, ApiError> {
     let schema = serde_json::to_value(schemars::schema_for!(Op))
         .map_err(|error| validation(error.to_string()))?;
     if let Some(op) = op {
+        let op = op.replace('-', "_");
         let variants = schema
             .get("oneOf")
             .and_then(Value::as_array)
@@ -388,7 +390,7 @@ pub fn schema(op: Option<&str>) -> Result<Value, ApiError> {
             .find(|shape| {
                 shape
                     .get("properties")
-                    .and_then(|properties| properties.get(op))
+                    .and_then(|properties| properties.get(&op))
                     .is_some()
             })
             .cloned()
@@ -448,6 +450,45 @@ pub fn pretty_show(value: &Value) -> String {
                 ));
             }
         }
+    }
+    let cut = value.get("cut").and_then(Value::as_str);
+    output.push_str("\nSEQUENCE");
+    if let Some(cut) = cut {
+        output.push_str(&format!(" ({cut})"));
+    }
+    output.push('\n');
+    for shot in value
+        .get("shots")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        output.push_str(&format!(
+            "  {}  {} / {}  frames {}..{}\n",
+            shot["position"].as_u64().unwrap_or_default(),
+            shot["shot"].as_str().unwrap_or("shot"),
+            shot["take"].as_str().unwrap_or("take"),
+            shot["start"].as_u64().unwrap_or_default(),
+            shot["end"].as_u64().unwrap_or_default(),
+        ));
+    }
+    output.push_str("STICKIES\n");
+    for sticky in value
+        .get("stickies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        output.push_str(&format!(
+            "  {}  {}{}\n",
+            sticky["id"].as_str().unwrap_or("sticky"),
+            sticky["text"].as_str().unwrap_or(""),
+            if sticky["resolved"].as_bool().unwrap_or(false) {
+                " (resolved)"
+            } else {
+                ""
+            }
+        ));
     }
     output
 }
@@ -511,28 +552,33 @@ fn checked_render_path(project: &Path, requested: &Path) -> Result<PathBuf, ApiE
             .map_err(StoreError::from)?
             .join(requested)
     };
-    let project = if project.is_absolute() {
+    let project_input = if project.is_absolute() {
         project.to_path_buf()
     } else {
         std::env::current_dir()
             .map_err(StoreError::from)?
             .join(project)
     };
-    if requested.starts_with(&project) {
-        let cache = project.join(".cache");
-        if !requested.starts_with(&cache) {
-            return Err(validation(
-                "render output inside a project must be under .cache/",
-            ));
-        }
-        reject_symlink(&cache)?;
-        let parent = requested
-            .parent()
-            .ok_or_else(|| validation("render output has no parent directory"))?;
-        fs::create_dir_all(parent).map_err(StoreError::from)?;
-        reject_symlink_parents_between(parent, &project)?;
-    } else if let Some(parent) = requested.parent() {
-        fs::create_dir_all(parent).map_err(StoreError::from)?;
+    let project = fs::canonicalize(&project_input).map_err(StoreError::from)?;
+    let parent = requested
+        .parent()
+        .ok_or_else(|| validation("render output has no parent directory"))?;
+    let existing_parent = nearest_existing_ancestor(parent)?;
+    let real_existing_parent = fs::canonicalize(existing_parent).map_err(StoreError::from)?;
+    let cache = project.join(".cache");
+    let cache_is_real = cache
+        .symlink_metadata()
+        .map(|metadata| !metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    if !cache_is_real && requested.starts_with(project_input.join(".cache")) {
+        return Err(validation("render output parent must not be a symlink"));
+    }
+    if has_project_ancestor(&real_existing_parent, &project)?
+        && (!cache_is_real || !real_existing_parent.starts_with(&cache))
+    {
+        return Err(validation(
+            "render output inside a project must be under a real .cache/ directory",
+        ));
     }
     if requested
         .symlink_metadata()
@@ -540,27 +586,95 @@ fn checked_render_path(project: &Path, requested: &Path) -> Result<PathBuf, ApiE
     {
         return Err(validation("render output must not be a symlink"));
     }
+    if existing_output_aliases_protected_file(&project, &requested)? {
+        return Err(validation(
+            "render output must not overwrite project.json, history/, or sources/",
+        ));
+    }
+    fs::create_dir_all(parent).map_err(StoreError::from)?;
+    let real_parent = fs::canonicalize(parent).map_err(StoreError::from)?;
+    if has_project_ancestor(&real_parent, &project)?
+        && (!cache_is_real || !real_parent.starts_with(&cache))
+    {
+        return Err(validation(
+            "render output inside a project must be under a real .cache/ directory",
+        ));
+    }
+    if existing_output_aliases_protected_file(&project, &requested)? {
+        return Err(validation(
+            "render output must not overwrite project.json, history/, or sources/",
+        ));
+    }
     Ok(requested)
 }
 
-fn reject_symlink(path: &Path) -> Result<(), ApiError> {
-    if path
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        Err(validation("render output parent must not be a symlink"))
-    } else {
-        Ok(())
-    }
+fn nearest_existing_ancestor(path: &Path) -> Result<&Path, ApiError> {
+    path.ancestors()
+        .find(|candidate| candidate.symlink_metadata().is_ok())
+        .ok_or_else(|| validation("render output has no existing parent"))
 }
-fn reject_symlink_parents_between(path: &Path, project: &Path) -> Result<(), ApiError> {
-    for ancestor in path
-        .ancestors()
-        .take_while(|ancestor| ancestor.starts_with(project))
-    {
-        reject_symlink(ancestor)?;
+
+fn has_project_ancestor(path: &Path, project: &Path) -> Result<bool, ApiError> {
+    for ancestor in path.ancestors() {
+        if same_filesystem_identity(ancestor, project)? {
+            return Ok(true);
+        }
     }
-    Ok(())
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn same_filesystem_identity(left: &Path, right: &Path) -> Result<bool, ApiError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let left = fs::metadata(left).map_err(StoreError::from)?;
+    let right = fs::metadata(right).map_err(StoreError::from)?;
+    Ok(left.dev() == right.dev() && left.ino() == right.ino())
+}
+
+#[cfg(not(unix))]
+fn same_filesystem_identity(left: &Path, right: &Path) -> Result<bool, ApiError> {
+    Ok(fs::canonicalize(left).map_err(StoreError::from)?
+        == fs::canonicalize(right).map_err(StoreError::from)?)
+}
+
+fn existing_output_aliases_protected_file(project: &Path, output: &Path) -> Result<bool, ApiError> {
+    if output.symlink_metadata().is_err() {
+        return Ok(false);
+    }
+    if same_filesystem_identity(output, &project.join("project.json"))? {
+        return Ok(true);
+    }
+    for directory in [project.join("history"), project.join("sources")] {
+        if aliases_file_under(output, &directory)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn aliases_file_under(output: &Path, directory: &Path) -> Result<bool, ApiError> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(StoreError::from(error).into()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(StoreError::from)?;
+        let path = entry.path();
+        let metadata = path.symlink_metadata().map_err(StoreError::from)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            if aliases_file_under(output, &path)? {
+                return Ok(true);
+            }
+        } else if metadata.is_file() && same_filesystem_identity(output, &path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 fn encode_id(id: &str) -> String {
     id.as_bytes()
@@ -612,6 +726,13 @@ pub fn map_error(error: ApiError) -> Value {
             "validation",
             "a write requires --base-version".into(),
             "run `storyboard show PROJECT` and copy its `version` value".into(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        ApiError::Usage { message } => (
+            "usage",
+            message,
+            "run `storyboard <verb> --help` for usage".into(),
             Vec::new(),
             Vec::new(),
         ),

@@ -24,10 +24,10 @@ fn main() {
         }
         Err(error) => {
             let message = error.to_string();
-            let mapped = if message.contains("--base-version") {
+            let mapped = if write_verb_is_missing_base_version() {
                 ops_api::ApiError::MissingBaseVersion
             } else {
-                ops_api::validation(message)
+                ops_api::ApiError::Usage { message }
             };
             print(ops_api::map_error(mapped), false, false, 2)
         }
@@ -38,11 +38,7 @@ fn print(value: serde_json::Value, pretty: bool, is_show: bool, code: i32) {
     let encoded = if pretty && is_show {
         ops_api::pretty_show(&value)
     } else {
-        let result = if pretty {
-            serde_json::to_string_pretty(&value)
-        } else {
-            serde_json::to_string(&value)
-        };
+        let result = serde_json::to_string(&value);
         result.unwrap_or_else(|error| json!({"error": {"kind": "serialization", "message": error.to_string(), "hint": "report this error"}}).to_string())
     };
     let output = if code == 0 {
@@ -54,4 +50,42 @@ fn print(value: serde_json::Value, pretty: bool, is_show: bool, code: i32) {
     if code != 0 {
         std::process::exit(code);
     }
+}
+
+fn write_verb_is_missing_base_version() -> bool {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let is_write_verb = args.iter().any(|arg| {
+        matches!(
+            arg.to_str(),
+            Some(
+                "add-scene"
+                    | "add-shot"
+                    | "add-panel"
+                    | "add-text"
+                    | "add-image"
+                    | "add-take"
+                    | "add-cut"
+                    | "update-cut"
+                    | "remove-cut"
+                    | "add-clip"
+                    | "update-clip"
+                    | "remove-clip"
+                    | "set-shot"
+                    | "move-shot"
+                    | "select-take"
+                    | "trim"
+                    | "undo"
+                    | "note"
+                    | "reply"
+                    | "resolve"
+            )
+        )
+    });
+    is_write_verb
+        && !args.iter().any(|arg| {
+            arg == "--base-version"
+                || arg
+                    .to_str()
+                    .is_some_and(|value| value.starts_with("--base-version="))
+        })
 }
