@@ -1176,3 +1176,88 @@ fn render_large_text_is_not_hard_capped_below_canvas_height() {
         "a normal 4K font size must not be clamped to 128px"
     );
 }
+
+#[test]
+fn render_dense_panel_keeps_separate_lines() {
+    let mut project = fixture();
+    let panel = panel(&mut project, 0);
+    panel.background = "black".into();
+    panel.layers.clear();
+    panel.strokes = (0..60)
+        .map(|line| Stroke {
+            color: "white".into(),
+            width: 2.0,
+            points: (0..1000)
+                .map(|step| {
+                    let x = step as f64 * 1440.0 / 999.0;
+                    [x, 7.5 + line as f64 * 15.0 + 3.0 * (x / 40.0).sin()]
+                })
+                .collect(),
+            extra: Default::default(),
+        })
+        .collect();
+
+    let rendered = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        1440,
+        RenderMode::Stage,
+    )
+    .expect("dense panel renders");
+    let pixels = rgba(&rendered);
+    let column = 720;
+    let mut runs = 0;
+    let mut inked = false;
+    for y in 0..pixels.height() {
+        let ink = pixels.get_pixel(column, y).0[0] > 128;
+        if ink && !inked {
+            runs += 1;
+        }
+        inked = ink;
+    }
+    assert!(
+        runs >= 55,
+        "60 dense strokes must stay separate lines, found {runs} ink runs"
+    );
+}
+
+#[test]
+fn render_dense_straight_line_stays_crisp() {
+    let mut project = fixture();
+    let panel = panel(&mut project, 0);
+    panel.background = "black".into();
+    panel.layers.clear();
+    panel.strokes = vec![Stroke {
+        color: "white".into(),
+        width: 2.0,
+        points: (0..50_000)
+            .map(|step| {
+                let t = step as f64 / 49_999.0;
+                [t * 1440.0, t * 900.0]
+            })
+            .collect(),
+        extra: Default::default(),
+    }];
+
+    let rendered = render_panel(
+        &project,
+        Path::new("."),
+        "shot-1",
+        "take-1",
+        "panel-1",
+        1440,
+        RenderMode::Stage,
+    )
+    .expect("dense line renders");
+    let pixels = rgba(&rendered);
+    assert!(pixels.get_pixel(720, 450).0[0] > 128, "the line is drawn");
+    for (x, y) in [(720, 420), (720, 480), (300, 600), (1100, 200)] {
+        assert!(
+            pixels.get_pixel(x, y).0[0] < 64,
+            "pixel ({x}, {y}) is off the line and must stay background"
+        );
+    }
+}
