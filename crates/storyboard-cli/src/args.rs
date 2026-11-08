@@ -32,6 +32,8 @@ pub struct WriteArgs {
 pub enum Command {
     #[command(about = "Serve MCP tools over standard input and output")]
     Mcp(McpArgs),
+    #[command(about = "Open the workbench: a local browser interface for a workspace")]
+    Serve(ServeArgs),
     #[command(about = "Create an empty project")]
     New(NewArgs),
     #[command(about = "Add a scene")]
@@ -90,6 +92,20 @@ pub enum Command {
     Notes(NotesArgs),
     #[command(about = "Print public operation and layer shapes")]
     Schema(SchemaArgs),
+}
+
+#[derive(Args, JsonSchema)]
+pub struct ServeArgs {
+    #[arg(default_value = ".", help = "Workspace folder containing projects")]
+    pub workspace: PathBuf,
+    #[arg(
+        long,
+        default_value_t = 7420,
+        help = "Port on 127.0.0.1 (0 picks a free one)"
+    )]
+    pub port: u16,
+    #[arg(long, help = "Do not open a browser")]
+    pub no_open: bool,
 }
 
 #[derive(Args, JsonSchema)]

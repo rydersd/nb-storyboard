@@ -13,6 +13,9 @@ pub fn run(command: Command) -> Result<Value, ApiError> {
         Command::Mcp(_) => Err(ops_api::validation(
             "MCP must run through the stdio entry point",
         )),
+        Command::Serve(_) => Err(ops_api::validation(
+            "serve must run through its own entry point",
+        )),
         Command::New(a) => ops_api::create_project(&a.dir, &a.title, a.fps, a.width, a.height),
         Command::AddScene(a) => write(
             &a.write,

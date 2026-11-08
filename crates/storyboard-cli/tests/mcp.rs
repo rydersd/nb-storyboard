@@ -24,7 +24,8 @@ fn mcp_tools_list_mirrors_every_cli_verb() {
     let expected: BTreeSet<_> = Cli::command()
         .get_subcommands()
         .map(|command| command.get_name())
-        .filter(|name| *name != "mcp")
+        // Entry points, not verbs on a project: MCP itself and the workbench server.
+        .filter(|name| !matches!(*name, "mcp" | "serve"))
         .map(|name| name.replace('-', "_"))
         .collect();
     let mirrored: BTreeSet<_> = names
@@ -44,7 +45,7 @@ fn mcp_every_tool_schema_matches_its_cli_arguments() {
     let cli = Cli::command();
     for command in cli
         .get_subcommands()
-        .filter(|command| command.get_name() != "mcp")
+        .filter(|command| !matches!(command.get_name(), "mcp" | "serve"))
     {
         let tool_name = command.get_name().replace('-', "_");
         let tool = tools
