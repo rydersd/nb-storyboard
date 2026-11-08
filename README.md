@@ -2,9 +2,36 @@
 
 ## Download and run
 
-Download the archive for your Mac from the project's GitHub Release: `storyboard-aarch64-apple-darwin.tar.gz` for Apple Silicon or `storyboard-x86_64-apple-darwin.tar.gz` for Intel. Verify its entry in `SHA256SUMS`, unpack it, and run the included `storyboard` binary; it does not require Rust or other developer tools.
+Get the current archive from the [Releases page](https://github.com/rydersd/nb-storyboard/releases): `storyboard-aarch64-apple-darwin.tar.gz` for Apple Silicon or `storyboard-x86_64-apple-darwin.tar.gz` for Intel. The commands below use macOS's built-in `curl`, `shasum`, and `tar`; Rust and other developer tools are not required.
 
-The release binaries are unsigned. On first run, remove the quarantine attribute with `xattr -d com.apple.quarantine storyboard`, or Control-click the binary in Finder and choose **Open**.
+Apple Silicon:
+
+```sh
+curl -LO https://github.com/rydersd/nb-storyboard/releases/latest/download/storyboard-aarch64-apple-darwin.tar.gz
+curl -LO https://github.com/rydersd/nb-storyboard/releases/latest/download/SHA256SUMS
+shasum -a 256 -c SHA256SUMS --ignore-missing
+tar -xzf storyboard-aarch64-apple-darwin.tar.gz
+STORYBOARD="$PWD/storyboard-aarch64-apple-darwin/storyboard"
+```
+
+Intel:
+
+```sh
+curl -LO https://github.com/rydersd/nb-storyboard/releases/latest/download/storyboard-x86_64-apple-darwin.tar.gz
+curl -LO https://github.com/rydersd/nb-storyboard/releases/latest/download/SHA256SUMS
+shasum -a 256 -c SHA256SUMS --ignore-missing
+tar -xzf storyboard-x86_64-apple-darwin.tar.gz
+STORYBOARD="$PWD/storyboard-x86_64-apple-darwin/storyboard"
+```
+
+The release binaries are unsigned and not notarized. Gatekeeper will block the first run; remove the quarantine attribute, then check the binary:
+
+```sh
+xattr -d com.apple.quarantine "$STORYBOARD"
+"$STORYBOARD" --version
+```
+
+Keep using `"$STORYBOARD"` below, or put the binary on your `PATH` (for example, copy it into a directory already on your `PATH`).
 
 ## Concept map
 
@@ -27,7 +54,8 @@ A shot remains one node even when several cuts use it. A panel is an image; a fr
 Set `STORYBOARD` to the unpacked binary and run this from any writable folder. The commands make a four-shot project, render a panel and the story contact sheet, add a sticky, and undo that sticky. This is an executable example: the test suite runs every block marked `runnable`.
 
 ```sh runnable
-WORKSPACE="${WORKSPACE:-$(mktemp -d)}"
+WORKSPACE="${WORKSPACE:-$PWD/storyboard-workspace}"
+mkdir -p "$WORKSPACE"
 PROJECT="$WORKSPACE/night-station"
 version() { sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$1"; }
 
@@ -65,15 +93,15 @@ The server uses standard input and output. It is not registered automatically; c
 For Claude Code, register the downloaded binary when you decide that machine should use it:
 
 ```sh
-claude mcp add storyboard -- storyboard mcp <workspace>
+claude mcp add storyboard -- "$STORYBOARD" mcp "$WORKSPACE"
 ```
 
-For Codex, add the equivalent entry to its `config.toml`:
+For Codex, add the equivalent entry to its `config.toml`. Replace the two placeholder paths with the absolute values of `"$STORYBOARD"` and `"$WORKSPACE"`; TOML does not expand shell variables:
 
 ```toml
 [mcp_servers.storyboard]
-command = "/absolute/path/to/storyboard"
-args = ["mcp", "/absolute/path/to/workspace"]
+command = "/absolute/path/to/storyboard-aarch64-apple-darwin/storyboard"
+args = ["mcp", "/absolute/path/to/storyboard-workspace"]
 ```
 
 Both clients can read with `show`, `notes`, `history`, and `schema`; writes use the `base_version` returned by the previous read or write. Stickies are the shared note channel. The walkthrough's MCP evidence exercises the server directly over stdio, but no real Claude Code or Codex registration has run.
