@@ -64,7 +64,7 @@ fn mcp_every_tool_schema_matches_its_cli_arguments() {
                 .any(|argument| argument.get_id().as_str() == "author");
         for argument in command.get_arguments() {
             let id = argument.get_id().as_str();
-            if id == "author" || id == "pretty" {
+            if (id == "author" && is_write) || id == "pretty" {
                 continue;
             }
             let name = if id == "dir" { "project" } else { id };
@@ -240,7 +240,7 @@ fn mcp_writes_are_compact_and_default_author_from_client() {
 fn mcp_layer_schema_is_exposed_and_errors_have_contract_fields() {
     let (workspace, project, _version) = create_project();
     let mut mcp = Mcp::start(workspace.path(), "Codex");
-    let schema = result(&mcp.tool("schema", json!({"project": project})));
+    let schema = result(&mcp.tool("schema", json!({})));
     assert_eq!(schema["layers"]["image"]["required"], json!(["src"]));
     assert_eq!(
         schema["layers"]["text"]["required"],
