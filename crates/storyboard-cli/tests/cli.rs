@@ -182,7 +182,10 @@ fn cli_readme_mcp_setup_invokes_storyboard_mcp() {
 
     let codex_command = readme
         .lines()
-        .find_map(|line| line.strip_prefix("command = \"").and_then(|line| line.strip_suffix('\"')))
+        .find_map(|line| {
+            line.strip_prefix("command = \"")
+                .and_then(|line| line.strip_suffix('\"'))
+        })
         .expect("README Codex command");
     assert!(
         codex_command.starts_with('/'),
@@ -192,11 +195,20 @@ fn cli_readme_mcp_setup_invokes_storyboard_mcp() {
         .lines()
         .find_map(|line| line.strip_prefix("args = "))
         .expect("README Codex args");
-    assert_eq!(codex_args, "[\"mcp\", \"/absolute/path/to/storyboard-workspace\"]");
+    assert_eq!(
+        codex_args,
+        "[\"mcp\", \"/absolute/path/to/storyboard-workspace\"]"
+    );
 
-    let help = storyboard().args(["mcp", "--help"]).output().expect("MCP help");
+    let help = storyboard()
+        .args(["mcp", "--help"])
+        .output()
+        .expect("MCP help");
     assert!(help.status.success(), "storyboard mcp must exist");
-    let typo = storyboard().args(["mpc", "--help"]).output().expect("typo help");
+    let typo = storyboard()
+        .args(["mpc", "--help"])
+        .output()
+        .expect("typo help");
     assert!(!typo.status.success(), "storyboard mpc must fail");
 }
 
