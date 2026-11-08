@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use schemars::JsonSchema;
 
 #[derive(Parser)]
 #[command(
@@ -15,7 +16,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, JsonSchema)]
 pub struct WriteArgs {
     #[arg(help = "Project folder")]
     pub dir: PathBuf,
@@ -46,10 +47,7 @@ pub enum Command {
     #[command(about = "Copy a file into sources/")]
     Import(ImportArgs),
     #[command(about = "Scan source files and their uses")]
-    Sources {
-        #[arg(help = "Project folder")]
-        dir: PathBuf,
-    },
+    Sources(SourcesArgs),
     #[command(about = "Add a take to a shot")]
     AddTake(AddTakeArgs),
     #[command(about = "Add a named alternative cut")]
@@ -94,13 +92,13 @@ pub enum Command {
     Schema(SchemaArgs),
 }
 
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct McpArgs {
     #[arg(help = "Workspace folder containing projects")]
     pub workspace: PathBuf,
 }
 
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct NewArgs {
     #[arg(help = "New project folder")]
     pub dir: PathBuf,
@@ -118,9 +116,10 @@ pub struct NewArgs {
     pub height: u32,
 }
 
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct AddSceneArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Scene title")]
     pub title: String,
@@ -129,9 +128,10 @@ pub struct AddSceneArgs {
     #[arg(long, help = "Zero-based insertion index")]
     pub index: Option<usize>,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct AddShotArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Owning scene id")]
     pub scene: String,
@@ -142,9 +142,10 @@ pub struct AddShotArgs {
     #[arg(long, help = "Zero-based insertion index")]
     pub index: Option<usize>,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct AddPanelArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Shot id")]
     pub shot: Option<String>,
@@ -159,9 +160,10 @@ pub struct AddPanelArgs {
     #[arg(long, help = "Zero-based insertion index")]
     pub index: Option<usize>,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct AddTextArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Shot id")]
     pub shot: Option<String>,
@@ -196,9 +198,10 @@ pub struct AddTextArgs {
     #[arg(long, default_value = "#000000", help = "CSS text color")]
     pub color: String,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct AddImageArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Shot id")]
     pub shot: Option<String>,
@@ -238,7 +241,7 @@ pub struct AddImageArgs {
     )]
     pub fit: String,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct ImportArgs {
     #[arg(help = "Project folder")]
     pub dir: PathBuf,
@@ -247,9 +250,15 @@ pub struct ImportArgs {
     #[arg(long, help = "Destination below sources/")]
     pub destination: PathBuf,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
+pub struct SourcesArgs {
+    #[arg(help = "Project folder")]
+    pub dir: PathBuf,
+}
+#[derive(Args, JsonSchema)]
 pub struct AddTakeArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Shot id")]
     pub shot: String,
@@ -260,9 +269,10 @@ pub struct AddTakeArgs {
     #[arg(long, help = "Zero-based insertion index")]
     pub index: Option<usize>,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct AddCutArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Cut name")]
     pub name: String,
@@ -271,25 +281,28 @@ pub struct AddCutArgs {
     #[arg(long, help = "Zero-based insertion index")]
     pub index: Option<usize>,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct UpdateCutArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Cut id")]
     pub cut: String,
     #[arg(long, help = "New cut name")]
     pub name: String,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct RemoveCutArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Cut id")]
     pub cut: String,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct AddClipArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Owning cut id")]
     pub cut: String,
@@ -304,9 +317,10 @@ pub struct AddClipArgs {
     #[arg(long, help = "Zero-based insertion index")]
     pub index: Option<usize>,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct UpdateClipArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Owning cut id")]
     pub cut: String,
@@ -315,18 +329,20 @@ pub struct UpdateClipArgs {
     #[arg(long, help = "Take id for this shot clip")]
     pub take: Option<String>,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct RemoveClipArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Owning cut id")]
     pub cut: String,
     #[arg(long, help = "Clip id")]
     pub clip: String,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct SetShotArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Shot id")]
     pub shot: String,
@@ -345,9 +361,10 @@ pub struct SetShotArgs {
     #[arg(long, help = "Duration in seconds")]
     pub duration: Option<f64>,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct MoveShotArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Shot id")]
     pub shot: String,
@@ -356,38 +373,41 @@ pub struct MoveShotArgs {
     #[arg(long, help = "Zero-based destination index")]
     pub index: usize,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct SelectTakeArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Shot id")]
     pub shot: String,
     #[arg(long, help = "Take id")]
     pub take: String,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct TrimArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Cut id")]
     pub cut: String,
     #[arg(long, help = "Clip id")]
     pub clip: String,
-    #[arg(long, help = "First frame, inclusive")]
+    #[arg(long, help = "First frame, inclusive, in frames")]
     pub r#in: Option<u64>,
     #[arg(long, help = "End frame, exclusive")]
     pub out: Option<u64>,
     #[arg(long, help = "Fixed clip slot length in frames")]
     pub slot: Option<u64>,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct UndoArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, default_value_t = 1, help = "Number of your commits to undo")]
     pub steps: usize,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct HistoryArgs {
     #[arg(help = "Project folder")]
     pub dir: PathBuf,
@@ -396,14 +416,14 @@ pub struct HistoryArgs {
     #[arg(long, help = "Include operations and inverses")]
     pub full: bool,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct ShowArgs {
     #[arg(help = "Project folder")]
     pub dir: PathBuf,
     #[arg(long, help = "Cut id instead of the active sequence")]
     pub cut: Option<String>,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct PanelImageArgs {
     #[arg(help = "Project folder")]
     pub dir: PathBuf,
@@ -422,7 +442,7 @@ pub struct PanelImageArgs {
     #[arg(long, help = "PNG output path")]
     pub out: Option<PathBuf>,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct CutSheetArgs {
     #[arg(help = "Project folder")]
     pub dir: PathBuf,
@@ -433,9 +453,10 @@ pub struct CutSheetArgs {
     #[arg(long, help = "PNG output path")]
     pub out: PathBuf,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct NoteArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Sticky text")]
     pub text: String,
@@ -444,9 +465,10 @@ pub struct NoteArgs {
     #[arg(long, default_value = "none", help = "Pin text, such as shot:shot-1")]
     pub pin: String,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct ReplyArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Sticky id to reply to")]
     pub sticky: String,
@@ -455,14 +477,15 @@ pub struct ReplyArgs {
     #[arg(long, default_value = "note", help = "Kind: note, todo, or question")]
     pub kind: String,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct ResolveArgs {
     #[command(flatten)]
+    #[schemars(flatten)]
     pub write: WriteArgs,
     #[arg(long, help = "Sticky id")]
     pub sticky: String,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct NotesArgs {
     #[arg(help = "Project folder")]
     pub dir: PathBuf,
@@ -477,7 +500,7 @@ pub struct NotesArgs {
     #[arg(long, help = "Only unresolved notes")]
     pub unresolved: bool,
 }
-#[derive(Args)]
+#[derive(Args, JsonSchema)]
 pub struct SchemaArgs {
     #[arg(help = "Optional snake_case operation name")]
     pub op: Option<String>,

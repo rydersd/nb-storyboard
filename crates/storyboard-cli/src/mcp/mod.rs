@@ -3,17 +3,20 @@
 use std::{
     fs,
     io::{self, BufRead, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use clap::CommandFactory;
+use schemars::JsonSchema;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use storyboard_core::{Author, ClipSource, CutSource, Op, ShotSource};
-use storyboard_store::{history, import_source, open, scan_sources};
+use storyboard_store::{import_source, scan_sources};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
-    args::{CutSheetArgs, PanelImageArgs},
+    args::*,
     ops_api::{self, ApiError},
 };
 
@@ -51,6 +54,105 @@ const TOOLS: [(&str, &str); 30] = [
     ("apply", "Apply public operations when no named tool fits."),
 ];
 
+#[allow(dead_code)]
+#[derive(JsonSchema, Serialize)]
+struct ApplyArgs {
+    /// Project folder.
+    project: PathBuf,
+    /// Version read before this edit.
+    base_version: String,
+    /// Public operations to apply in order.
+    ops: Vec<Op>,
+    /// Optional history note for this write.
+    note: Option<String>,
+    /// Return the full project after the write.
+    full: Option<bool>,
+}
+
+fn input_schema(name: &str) -> Value {
+    match name {
+        "new" => schema_for_args::<NewArgs>(name, false),
+        "add_scene" => schema_for_args::<AddSceneArgs>(name, true),
+        "add_shot" => schema_for_args::<AddShotArgs>(name, true),
+        "add_panel" => schema_for_args::<AddPanelArgs>(name, true),
+        "add_text" => schema_for_args::<AddTextArgs>(name, true),
+        "add_image" => schema_for_args::<AddImageArgs>(name, true),
+        "import" => schema_for_args::<ImportArgs>(name, false),
+        "sources" => schema_for_args::<SourcesArgs>(name, false),
+        "add_take" => schema_for_args::<AddTakeArgs>(name, true),
+        "add_cut" => schema_for_args::<AddCutArgs>(name, true),
+        "update_cut" => schema_for_args::<UpdateCutArgs>(name, true),
+        "remove_cut" => schema_for_args::<RemoveCutArgs>(name, true),
+        "add_clip" => schema_for_args::<AddClipArgs>(name, true),
+        "update_clip" => schema_for_args::<UpdateClipArgs>(name, true),
+        "remove_clip" => schema_for_args::<RemoveClipArgs>(name, true),
+        "set_shot" => schema_for_args::<SetShotArgs>(name, true),
+        "move_shot" => schema_for_args::<MoveShotArgs>(name, true),
+        "select_take" => schema_for_args::<SelectTakeArgs>(name, true),
+        "trim" => schema_for_args::<TrimArgs>(name, true),
+        "undo" => schema_for_args::<UndoArgs>(name, true),
+        "history" => schema_for_args::<HistoryArgs>(name, false),
+        "show" => schema_for_args::<ShowArgs>(name, false),
+        "panel_image" => schema_for_args::<PanelImageArgs>(name, false),
+        "cut_sheet" => schema_for_args::<CutSheetArgs>(name, false),
+        "note" => schema_for_args::<NoteArgs>(name, true),
+        "reply" => schema_for_args::<ReplyArgs>(name, true),
+        "resolve" => schema_for_args::<ResolveArgs>(name, true),
+        "notes" => schema_for_args::<NotesArgs>(name, true),
+        "schema" => schema_for_args::<SchemaArgs>(name, false),
+        "apply" => serde_json::to_value(schemars::schema_for!(ApplyArgs))
+            .expect("ApplyArgs schema must serialize"),
+        _ => unreachable!("tool list and schema dispatch must match"),
+    }
+}
+
+fn schema_for_args<T: JsonSchema>(name: &str, write: bool) -> Value {
+    let mut schema =
+        serde_json::to_value(schemars::schema_for!(T)).expect("argument schema must serialize");
+    let properties = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .expect("argument schema must be an object");
+    if let Some(project) = properties.remove("dir") {
+        properties.insert("project".into(), project);
+    }
+    properties.remove("author");
+
+    let cli_name = name.replace('_', "-");
+    let cli = Cli::command();
+    let command = cli
+        .find_subcommand(&cli_name)
+        .expect("each MCP tool must mirror a CLI command");
+    let mut required = Vec::new();
+    for argument in command.get_arguments() {
+        let id = argument.get_id().as_str();
+        if id == "author" || id == "pretty" {
+            continue;
+        }
+        let property_name = if id == "dir" { "project" } else { id };
+        if let Some(property) = properties
+            .get_mut(property_name)
+            .and_then(Value::as_object_mut)
+            && let Some(help) = argument.get_help()
+        {
+            property.insert("description".into(), Value::String(help.to_string()));
+        }
+        if argument.is_required_set() {
+            required.push(Value::String(property_name.to_owned()));
+        }
+    }
+    if write {
+        properties.insert(
+            "full".into(),
+            json!({"type":"boolean","description":"Return the full project after the write"}),
+        );
+    }
+    let object = schema.as_object_mut().expect("schema object");
+    object.insert("required".into(), Value::Array(required));
+    object.insert("additionalProperties".into(), Value::Bool(false));
+    schema
+}
+
 pub fn run(workspace: &Path) -> Result<(), ApiError> {
     let workspace = workspace
         .canonicalize()
@@ -69,6 +171,23 @@ pub fn run(workspace: &Path) -> Result<(), ApiError> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        if !matches!(
+            method,
+            "initialize" | "notifications/initialized" | "ping" | "tools/list" | "tools/call"
+        ) {
+            if let Some(id) = id {
+                let response = json!({
+                    "jsonrpc":"2.0",
+                    "id":id,
+                    "error":{"code":-32601,"message":"Method not found"}
+                });
+                serde_json::to_writer(&mut stdout, &response)
+                    .map_err(|e| ops_api::validation(e.to_string()))?;
+                writeln!(stdout).map_err(|e| ApiError::Store(e.into()))?;
+                stdout.flush().map_err(|e| ApiError::Store(e.into()))?;
+            }
+            continue;
+        }
         let result = match method {
             "initialize" => {
                 author = params
@@ -81,11 +200,14 @@ pub fn run(workspace: &Path) -> Result<(), ApiError> {
                     json!({"protocolVersion":"2025-06-18", "capabilities":{"tools":{"listChanged":false}}, "serverInfo":{"name":"storyboard","version":env!("CARGO_PKG_VERSION")}, "instructions":AGREEMENT}),
                 )
             }
-            "tools/list" => Ok(
-                json!({"tools": TOOLS.into_iter().map(|(name, description)| json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":true}})).collect::<Vec<_>>() }),
-            ),
+            "notifications/initialized" | "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({
+                "tools": TOOLS.into_iter().map(|(name, description)| {
+                    json!({"name":name,"description":description,"inputSchema":input_schema(name)})
+                }).collect::<Vec<_>>()
+            })),
             "tools/call" => call(&workspace, &author, params),
-            _ => Err(ops_api::validation(format!("unknown MCP method {method}"))),
+            _ => unreachable!("known MCP methods were checked above"),
         };
         if let Some(id) = id {
             let response = match result {
@@ -253,7 +375,7 @@ fn dispatch(
                 number(input, "steps", 1)?,
             )
         }
-        "history" => history_result(
+        "history" => ops_api::history_result(
             &project(workspace, input)?,
             number(input, "limit", 20)?,
             boolean(input, "full", false)?,
@@ -263,12 +385,15 @@ fn dispatch(
             return render_panel(workspace, input)
                 .map(|(value, bytes)| Output::Image(value, bytes));
         }
-        "cut_sheet" => ops_api::cut_sheet(CutSheetArgs {
-            dir: project(workspace, input)?,
-            cut: opt(input, "cut"),
-            width: number(input, "width", 1200)?,
-            out: path(input, "out")?,
-        }),
+        "cut_sheet" => ops_api::cut_sheet_in_workspace(
+            CutSheetArgs {
+                dir: project(workspace, input)?,
+                cut: opt(input, "cut"),
+                width: number(input, "width", 1200)?,
+                out: path(input, "out")?,
+            },
+            workspace,
+        ),
         "note" => write(
             workspace,
             input,
@@ -303,7 +428,14 @@ fn dispatch(
                 sticky: required(input, "sticky")?.into(),
             },
         ),
-        "notes" => notes(workspace, input),
+        "notes" => ops_api::notes_result(
+            &project(workspace, input)?,
+            opt(input, "kind"),
+            opt(input, "author"),
+            opt(input, "pin"),
+            boolean(input, "resolved", false)?,
+            boolean(input, "unresolved", false)?,
+        ),
         "schema" => ops_api::schema(opt_ref(input, "op")),
         "apply" => {
             let ops = serde_json::from_value(
@@ -323,7 +455,39 @@ fn dispatch(
         }
         _ => return Err(ops_api::validation(format!("unknown tool {name}"))),
     }?;
+    let result = if is_write_tool(name) && boolean(input, "full", false)? {
+        ops_api::full_write_result(&project(workspace, input)?, result, true)?
+    } else {
+        result
+    };
     Ok(Output::Text(result))
+}
+
+fn is_write_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "add_scene"
+            | "add_shot"
+            | "add_panel"
+            | "add_text"
+            | "add_image"
+            | "add_take"
+            | "add_cut"
+            | "update_cut"
+            | "remove_cut"
+            | "add_clip"
+            | "update_clip"
+            | "remove_clip"
+            | "set_shot"
+            | "move_shot"
+            | "select_take"
+            | "trim"
+            | "undo"
+            | "note"
+            | "reply"
+            | "resolve"
+            | "apply"
+    )
 }
 
 fn write(
@@ -346,24 +510,19 @@ fn add_panel(
     client: &str,
 ) -> Result<Value, ApiError> {
     let dir = project(workspace, input)?;
-    let loaded = open(&dir)?;
-    let (shot, take, _) = ops_api::target(
-        &loaded.project,
+    let op = ops_api::add_panel_op(
+        &dir,
         opt(input, "shot"),
         opt(input, "take"),
-        None,
         opt_ref(input, "at"),
+        opt(input, "id"),
+        opt_num(input, "time")?,
+        opt_num(input, "index")?,
     )?;
     ops_api::commit_ops(
         &dir,
         required(input, "base_version")?,
-        vec![Op::AddPanel {
-            shot,
-            take,
-            id: opt(input, "id"),
-            time: opt_num(input, "time")?,
-            index: opt_num(input, "index")?,
-        }],
+        vec![op],
         agent(client)?,
         opt(input, "note"),
     )
@@ -375,52 +534,40 @@ fn add_layer(
     kind: &str,
 ) -> Result<Value, ApiError> {
     let dir = project(workspace, input)?;
-    let loaded = open(&dir)?;
-    let (shot, take, panel) = ops_api::target(
-        &loaded.project,
-        opt(input, "shot"),
-        opt(input, "take"),
-        opt(input, "panel"),
-        opt_ref(input, "at"),
-    )?;
-    let fields = if kind == "text" {
-        fields([
-            ("text", Value::String(required(input, "text")?.into())),
-            ("x", json!(number(input, "x", 0.0)?)),
-            ("y", json!(number(input, "y", 0.0)?)),
-            ("width", json!(number(input, "width", 400.0)?)),
-            ("height", json!(number(input, "height", 100.0)?)),
-            ("font_size", json!(number(input, "font_size", 32.0)?)),
-            (
-                "color",
-                Value::String(opt(input, "color").unwrap_or_else(|| "#000000".into())),
-            ),
-        ])
+    let op = if kind == "text" {
+        ops_api::add_text_op(
+            &dir,
+            opt(input, "shot"),
+            opt(input, "take"),
+            opt(input, "panel"),
+            opt_ref(input, "at"),
+            required(input, "text")?.into(),
+            number(input, "x", 0.0)?,
+            number(input, "y", 0.0)?,
+            number(input, "width", 400.0)?,
+            number(input, "height", 100.0)?,
+            number(input, "font_size", 32.0)?,
+            opt(input, "color").unwrap_or_else(|| "#000000".into()),
+        )?
     } else {
-        fields([
-            ("src", Value::String(source(required(input, "src")?)?)),
-            ("x", json!(number(input, "x", 0.0)?)),
-            ("y", json!(number(input, "y", 0.0)?)),
-            ("width", json!(number(input, "width", 400.0)?)),
-            ("height", json!(number(input, "height", 300.0)?)),
-            (
-                "fit",
-                Value::String(opt(input, "fit").unwrap_or_else(|| "contain".into())),
-            ),
-        ])
+        ops_api::add_image_op(
+            &dir,
+            opt(input, "shot"),
+            opt(input, "take"),
+            opt(input, "panel"),
+            opt_ref(input, "at"),
+            required(input, "src")?,
+            number(input, "x", 0.0)?,
+            number(input, "y", 0.0)?,
+            number(input, "width", 400.0)?,
+            number(input, "height", 300.0)?,
+            opt(input, "fit").unwrap_or_else(|| "contain".into()),
+        )?
     };
     ops_api::commit_ops(
         &dir,
         required(input, "base_version")?,
-        vec![Op::AddLayer {
-            shot,
-            take,
-            panel,
-            id: None,
-            layer_type: kind.into(),
-            fields,
-            index: None,
-        }],
+        vec![op],
         agent(client)?,
         opt(input, "note"),
     )
@@ -466,141 +613,66 @@ fn update_clip(
     client: &str,
 ) -> Result<Value, ApiError> {
     let dir = project(workspace, input)?;
-    let loaded = open(&dir)?;
-    let cut = required(input, "cut")?;
-    let clip = required(input, "clip")?;
-    let shot = loaded
-        .project
-        .cuts
-        .iter()
-        .find(|c| c.id == cut)
-        .and_then(|c| c.clips.iter().find(|c| c.id == clip))
-        .and_then(|c| match &c.source {
-            ClipSource::Shot(s) => Some(s.shot.clone()),
-            ClipSource::Cut(_) => None,
-        })
-        .ok_or_else(|| ops_api::validation("take can only update a shot clip"))?;
+    let op = ops_api::update_clip_take_op(
+        &dir,
+        required(input, "cut")?.into(),
+        required(input, "clip")?.into(),
+        opt(input, "take"),
+    )?;
     ops_api::commit_ops(
         &dir,
         required(input, "base_version")?,
-        vec![Op::UpdateClip {
-            cut: cut.into(),
-            clip: clip.into(),
-            patch: fields([(
-                "source",
-                json!({"shot":{"shot":shot,"take":required(input,"take")?}}),
-            )]),
-        }],
+        vec![op],
         agent(client)?,
         opt(input, "note"),
     )
 }
 fn set_shot(workspace: &Path, input: &Map<String, Value>, client: &str) -> Result<Value, ApiError> {
-    let mut patch = Map::new();
-    for field in [
-        "title", "action", "dialogue", "speaker", "camera", "notes", "duration",
-    ] {
-        if let Some(value) = input.get(field) {
-            patch.insert(field.into(), value.clone());
-        }
-    }
-    if patch.is_empty() {
-        return Err(ops_api::validation("set_shot requires at least one field"));
-    }
-    write(
-        workspace,
-        input,
-        client,
-        Op::UpdateShot {
-            shot: required(input, "shot")?.into(),
-            patch,
-        },
-    )
+    let op = ops_api::set_shot_op(
+        required(input, "shot")?.into(),
+        opt(input, "title"),
+        opt(input, "action"),
+        opt(input, "dialogue"),
+        opt(input, "speaker"),
+        opt(input, "camera"),
+        opt(input, "notes"),
+        opt_num(input, "duration")?,
+    )?;
+    write(workspace, input, client, op)
 }
 fn trim(workspace: &Path, input: &Map<String, Value>, client: &str) -> Result<Value, ApiError> {
-    let mut patch = Map::new();
-    for field in ["in", "out", "slot"] {
-        if let Some(value) = input.get(field) {
-            patch.insert(field.into(), value.clone());
-        }
-    }
-    if patch.is_empty() {
-        return Err(ops_api::validation("trim requires in, out, or slot"));
-    }
-    write(
-        workspace,
-        input,
-        client,
-        Op::UpdateClip {
-            cut: required(input, "cut")?.into(),
-            clip: required(input, "clip")?.into(),
-            patch,
-        },
-    )
+    let op = ops_api::trim_op(
+        required(input, "cut")?.into(),
+        required(input, "clip")?.into(),
+        opt_num(input, "in")?,
+        opt_num(input, "out")?,
+        opt_num(input, "slot")?,
+    )?;
+    write(workspace, input, client, op)
 }
 fn render_panel(
     workspace: &Path,
     input: &Map<String, Value>,
 ) -> Result<(Value, Vec<u8>), ApiError> {
-    let value = ops_api::panel_image(PanelImageArgs {
-        dir: project(workspace, input)?,
-        shot: opt(input, "shot"),
-        take: opt(input, "take"),
-        panel: opt(input, "panel"),
-        at: opt(input, "at"),
-        width: number(input, "width", 960)?,
-        mode: opt(input, "mode").unwrap_or_else(|| "stage".into()),
-        out: opt(input, "out").map(PathBuf::from),
-    })?;
+    let value = ops_api::panel_image_in_workspace(
+        PanelImageArgs {
+            dir: project(workspace, input)?,
+            shot: opt(input, "shot"),
+            take: opt(input, "take"),
+            panel: opt(input, "panel"),
+            at: opt(input, "at"),
+            width: number(input, "width", 960)?,
+            mode: opt(input, "mode").unwrap_or_else(|| "stage".into()),
+            out: opt(input, "out").map(PathBuf::from),
+        },
+        workspace,
+    )?;
     let path = value
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| ops_api::validation("render returned no path"))?;
     let bytes = fs::read(path).map_err(storyboard_store::StoreError::from)?;
     Ok((value, bytes))
-}
-fn history_result(dir: &Path, limit: usize, full: bool) -> Result<Value, ApiError> {
-    let records = history(dir, limit)?;
-    if full {
-        Ok(json!({"history":records}))
-    } else {
-        Ok(
-            json!({"history":records.iter().map(storyboard_store::CommitSummary::from).collect::<Vec<_>>()}),
-        )
-    }
-}
-fn notes(workspace: &Path, input: &Map<String, Value>) -> Result<Value, ApiError> {
-    let loaded = open(&project(workspace, input)?)?;
-    let kind = opt_ref(input, "kind");
-    if let Some(kind) = kind
-        && !["note", "todo", "question"].contains(&kind)
-    {
-        return Err(ops_api::options(
-            "kind must be note, todo, or question",
-            ["note", "todo", "question"],
-        ));
-    }
-    let author = opt(input, "author")
-        .map(|a| ops_api::author(Some(a)))
-        .transpose()?;
-    let pin = opt_ref(input, "pin").map(ops_api::parse_pin).transpose()?;
-    let resolved = boolean(input, "resolved", false)?;
-    let unresolved = boolean(input, "unresolved", false)?;
-    if resolved && unresolved {
-        return Err(ops_api::validation("resolved conflicts with unresolved"));
-    }
-    let notes: Vec<_> = loaded
-        .project
-        .stickies
-        .into_iter()
-        .filter(|s| s.reply_to.is_none())
-        .filter(|s| kind.is_none_or(|k| s.kind == k))
-        .filter(|s| author.as_ref().is_none_or(|a| s.author == *a))
-        .filter(|s| pin.as_ref().is_none_or(|p| s.pin == *p))
-        .filter(|s| !resolved || s.resolved)
-        .filter(|s| !unresolved || !s.resolved)
-        .collect();
-    Ok(json!({"version":loaded.version,"notes":notes}))
 }
 fn project(workspace: &Path, input: &Map<String, Value>) -> Result<PathBuf, ApiError> {
     let requested = path(input, "project")?;
@@ -619,18 +691,49 @@ fn project(workspace: &Path, input: &Map<String, Value>) -> Result<PathBuf, ApiE
     }
 }
 fn project_destination(workspace: &Path, requested: PathBuf) -> Result<PathBuf, ApiError> {
+    if requested
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(ops_api::validation(
+            "new project path must not contain parent segments",
+        ));
+    }
     let path = if requested.is_absolute() {
         requested
     } else {
         workspace.join(requested)
     };
-    if path.starts_with(workspace) {
-        Ok(path)
-    } else {
-        Err(ops_api::validation(
+    if !path.starts_with(workspace) {
+        return Err(ops_api::validation(
             "project must be inside the MCP workspace",
-        ))
+        ));
     }
+    for ancestor in path.ancestors() {
+        if ancestor == workspace {
+            break;
+        }
+        if fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(ops_api::validation(
+                "new project path must not use symlinked parents",
+            ));
+        }
+    }
+    let existing = nearest_existing_ancestor(&path)?;
+    let canonical = existing
+        .canonicalize()
+        .map_err(|error| ApiError::Store(error.into()))?;
+    if !canonical.starts_with(workspace) {
+        return Err(ops_api::validation(
+            "project must be inside the MCP workspace",
+        ));
+    }
+    Ok(path)
+}
+fn nearest_existing_ancestor(path: &Path) -> Result<&Path, ApiError> {
+    path.ancestors()
+        .find(|ancestor| ancestor.exists())
+        .ok_or_else(|| ops_api::validation("project path has no existing ancestor"))
 }
 fn agent(name: &str) -> Result<Author, ApiError> {
     ops_api::author(Some(format!("agent:{name}")))
@@ -639,14 +742,6 @@ fn now() -> Result<String, ApiError> {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|e| ops_api::validation(e.to_string()))
-}
-fn source(src: &str) -> Result<String, ApiError> {
-    let src = src.strip_prefix("sources/").unwrap_or(src);
-    if src.is_empty() {
-        Err(ops_api::validation("src must name a source"))
-    } else {
-        Ok(format!("sources/{src}"))
-    }
 }
 fn fields<const N: usize>(values: [(&str, Value); N]) -> Map<String, Value> {
     values.into_iter().map(|(k, v)| (k.into(), v)).collect()

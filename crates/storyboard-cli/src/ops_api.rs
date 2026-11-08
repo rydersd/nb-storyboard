@@ -6,10 +6,10 @@ use std::{
 
 use serde_json::{Map, Value, json};
 use storyboard_core::{
-    AgentAuthor, Author, Format, Op, OpError, Pin, Project, RenderMode, ValidationIssue,
-    compile_active, compile_cut, render_cut_sheet, render_panel,
+    AgentAuthor, Author, ClipSource, Format, Op, OpError, Pin, Project, RenderMode,
+    ValidationIssue, compile_active, compile_cut, render_cut_sheet, render_panel,
 };
-use storyboard_store::{CommitError, StoreError, commit, create, open, undo};
+use storyboard_store::{CommitError, StoreError, commit, create, history, open, undo};
 
 use crate::args::{CutSheetArgs, PanelImageArgs};
 
@@ -139,6 +139,16 @@ pub fn commit_ops(
         json!({ "version": record.version, "summary": record.summary, "rebased": record.rebased, "ids": ids }),
     )
 }
+pub fn full_write_result(dir: &Path, mut result: Value, full: bool) -> Result<Value, ApiError> {
+    if full {
+        let loaded = open(dir)?;
+        let object = result
+            .as_object_mut()
+            .ok_or_else(|| validation("write result must be an object"))?;
+        object.insert("project".into(), json!(loaded.project));
+    }
+    Ok(result)
+}
 pub fn undo_ops(
     dir: &Path,
     base_version: &str,
@@ -164,6 +174,266 @@ pub fn parse_pin(value: &str) -> Result<Pin, ApiError> {
             ],
         )
     })
+}
+
+pub fn add_panel_op(
+    dir: &Path,
+    shot: Option<String>,
+    take: Option<String>,
+    at: Option<&str>,
+    id: Option<String>,
+    time: Option<f64>,
+    index: Option<usize>,
+) -> Result<Op, ApiError> {
+    let (shot, take) = match (at, shot, take) {
+        (Some(at), None, None) => {
+            let loaded = open(dir)?;
+            let (shot, take, _) = target(&loaded.project, None, None, None, Some(at))?;
+            (shot, take)
+        }
+        (Some(_), _, _) => {
+            return Err(validation("--at cannot be combined with --shot or --take"));
+        }
+        (None, Some(shot), Some(take)) => (shot, take),
+        (None, _, _) => return Err(validation("provide --shot and --take, or provide --at")),
+    };
+    Ok(Op::AddPanel {
+        shot,
+        take,
+        id,
+        time,
+        index,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_text_op(
+    dir: &Path,
+    shot: Option<String>,
+    take: Option<String>,
+    panel: Option<String>,
+    at: Option<&str>,
+    text: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    font_size: f64,
+    color: String,
+) -> Result<Op, ApiError> {
+    add_layer_op(
+        dir,
+        shot,
+        take,
+        panel,
+        at,
+        "text",
+        fields([
+            ("text", json!(text)),
+            ("x", json!(x)),
+            ("y", json!(y)),
+            ("width", json!(width)),
+            ("height", json!(height)),
+            ("font_size", json!(font_size)),
+            ("color", json!(color)),
+        ]),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_image_op(
+    dir: &Path,
+    shot: Option<String>,
+    take: Option<String>,
+    panel: Option<String>,
+    at: Option<&str>,
+    src: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    fit: String,
+) -> Result<Op, ApiError> {
+    add_layer_op(
+        dir,
+        shot,
+        take,
+        panel,
+        at,
+        "image",
+        fields([
+            ("src", json!(normalize_source_path(src)?)),
+            ("x", json!(x)),
+            ("y", json!(y)),
+            ("width", json!(width)),
+            ("height", json!(height)),
+            ("fit", json!(fit)),
+        ]),
+    )
+}
+
+fn add_layer_op(
+    dir: &Path,
+    shot: Option<String>,
+    take: Option<String>,
+    panel: Option<String>,
+    at: Option<&str>,
+    layer_type: &str,
+    fields: Map<String, Value>,
+) -> Result<Op, ApiError> {
+    let loaded = open(dir)?;
+    let (shot, take, panel) = target(&loaded.project, shot, take, panel, at)?;
+    Ok(Op::AddLayer {
+        shot,
+        take,
+        panel,
+        id: None,
+        layer_type: layer_type.into(),
+        fields,
+        index: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn set_shot_op(
+    shot: String,
+    title: Option<String>,
+    action: Option<String>,
+    dialogue: Option<String>,
+    speaker: Option<String>,
+    camera: Option<String>,
+    notes: Option<String>,
+    duration: Option<f64>,
+) -> Result<Op, ApiError> {
+    let mut patch = Map::new();
+    for (field, value) in [
+        ("title", title.map(Value::String)),
+        ("action", action.map(Value::String)),
+        ("dialogue", dialogue.map(Value::String)),
+        ("speaker", speaker.map(Value::String)),
+        ("camera", camera.map(Value::String)),
+        ("notes", notes.map(Value::String)),
+        ("duration", duration.map(|value| json!(value))),
+    ] {
+        if let Some(value) = value {
+            patch.insert(field.into(), value);
+        }
+    }
+    if patch.is_empty() {
+        return Err(validation("set-shot requires at least one field"));
+    }
+    Ok(Op::UpdateShot { shot, patch })
+}
+
+pub fn trim_op(
+    cut: String,
+    clip: String,
+    r#in: Option<u64>,
+    out: Option<u64>,
+    slot: Option<u64>,
+) -> Result<Op, ApiError> {
+    let mut patch = Map::new();
+    for (field, value) in [("in", r#in), ("out", out), ("slot", slot)] {
+        if let Some(value) = value {
+            patch.insert(field.into(), json!(value));
+        }
+    }
+    if patch.is_empty() {
+        return Err(validation("trim requires in, out, or slot"));
+    }
+    Ok(Op::UpdateClip { cut, clip, patch })
+}
+
+pub fn update_clip_take_op(
+    dir: &Path,
+    cut: String,
+    clip: String,
+    take: Option<String>,
+) -> Result<Op, ApiError> {
+    let take = take.ok_or_else(|| validation("update-clip requires --take"))?;
+    let loaded = open(dir)?;
+    let shot = loaded
+        .project
+        .cuts
+        .iter()
+        .find(|candidate| candidate.id == cut)
+        .and_then(|candidate| candidate.clips.iter().find(|item| item.id == clip))
+        .and_then(|item| match &item.source {
+            ClipSource::Shot(source) => Some(source.shot.clone()),
+            ClipSource::Cut(_) => None,
+        })
+        .ok_or_else(|| validation("--take can only update a shot clip"))?;
+    Ok(Op::UpdateClip {
+        cut,
+        clip,
+        patch: fields([("source", json!({"shot": {"shot": shot, "take": take}}))]),
+    })
+}
+
+pub fn normalize_source_path(src: &str) -> Result<String, ApiError> {
+    let stripped = src.strip_prefix("sources/").unwrap_or(src);
+    if stripped.is_empty() {
+        return Err(validation("src must name a file below sources/"));
+    }
+    Ok(format!("sources/{stripped}"))
+}
+
+pub fn history_result(dir: &Path, limit: usize, full: bool) -> Result<Value, ApiError> {
+    let records = history(dir, limit)?;
+    if full {
+        Ok(json!({"history": records}))
+    } else {
+        Ok(
+            json!({"history": records.iter().map(storyboard_store::CommitSummary::from).collect::<Vec<_>>()}),
+        )
+    }
+}
+
+pub fn notes_result(
+    dir: &Path,
+    kind: Option<String>,
+    author_value: Option<String>,
+    pin_value: Option<String>,
+    resolved: bool,
+    unresolved: bool,
+) -> Result<Value, ApiError> {
+    if resolved && unresolved {
+        return Err(validation("resolved conflicts with unresolved"));
+    }
+    if let Some(kind) = kind.as_deref()
+        && !["note", "todo", "question"].contains(&kind)
+    {
+        return Err(options(
+            "kind must be note, todo, or question",
+            ["note", "todo", "question"],
+        ));
+    }
+    let loaded = open(dir)?;
+    let author = author_value.map(|value| author(Some(value))).transpose()?;
+    let pin = pin_value.map(|value| parse_pin(&value)).transpose()?;
+    let notes: Vec<_> = loaded
+        .project
+        .stickies
+        .into_iter()
+        .filter(|sticky| sticky.reply_to.is_none())
+        .filter(|sticky| kind.as_deref().is_none_or(|kind| sticky.kind == kind))
+        .filter(|sticky| {
+            author
+                .as_ref()
+                .is_none_or(|author| sticky.author == *author)
+        })
+        .filter(|sticky| pin.as_ref().is_none_or(|pin| sticky.pin == *pin))
+        .filter(|sticky| !resolved || sticky.resolved)
+        .filter(|sticky| !unresolved || !sticky.resolved)
+        .collect();
+    Ok(json!({"version": loaded.version, "notes": notes}))
+}
+
+fn fields<const N: usize>(values: [(&str, Value); N]) -> Map<String, Value> {
+    values
+        .into_iter()
+        .map(|(key, value)| (key.into(), value))
+        .collect()
 }
 
 pub fn target(
@@ -304,6 +574,17 @@ pub fn show(dir: &Path, cut: Option<&str>) -> Result<Value, ApiError> {
 }
 
 pub fn panel_image(args: PanelImageArgs) -> Result<Value, ApiError> {
+    panel_image_with_root(args, None)
+}
+
+pub fn panel_image_in_workspace(args: PanelImageArgs, workspace: &Path) -> Result<Value, ApiError> {
+    panel_image_with_root(args, Some(workspace))
+}
+
+fn panel_image_with_root(
+    args: PanelImageArgs,
+    workspace: Option<&Path>,
+) -> Result<Value, ApiError> {
     let loaded = open(&args.dir)?;
     let (shot, take, panel) = target(
         &loaded.project,
@@ -334,7 +615,7 @@ pub fn panel_image(args: PanelImageArgs) -> Result<Value, ApiError> {
             encode_id(&panel)
         ))
     });
-    let path = checked_render_path(&args.dir, &path)?;
+    let path = checked_render_path(&args.dir, &path, workspace)?;
     fs::write(&path, rendered.png).map_err(StoreError::from)?;
     Ok(
         json!({"path": path, "width": rendered.width, "height": rendered.height, "warnings": rendered.warnings}),
@@ -342,6 +623,14 @@ pub fn panel_image(args: PanelImageArgs) -> Result<Value, ApiError> {
 }
 
 pub fn cut_sheet(args: CutSheetArgs) -> Result<Value, ApiError> {
+    cut_sheet_with_root(args, None)
+}
+
+pub fn cut_sheet_in_workspace(args: CutSheetArgs, workspace: &Path) -> Result<Value, ApiError> {
+    cut_sheet_with_root(args, Some(workspace))
+}
+
+fn cut_sheet_with_root(args: CutSheetArgs, workspace: Option<&Path>) -> Result<Value, ApiError> {
     let loaded = open(&args.dir)?;
     if let Some(cut) = args.cut.as_deref()
         && !loaded
@@ -370,7 +659,7 @@ pub fn cut_sheet(args: CutSheetArgs) -> Result<Value, ApiError> {
         None => compile_active(&loaded.project)?,
     };
     let rendered = render_cut_sheet(&loaded.project, &args.dir, &sequence, args.width)?;
-    let path = checked_render_path(&args.dir, &args.out)?;
+    let path = checked_render_path(&args.dir, &args.out, workspace)?;
     fs::write(&path, rendered.png).map_err(StoreError::from)?;
     Ok(
         json!({"path": path, "width": rendered.width, "height": rendered.height, "warnings": rendered.warnings}),
@@ -409,7 +698,7 @@ pub fn schema(op: Option<&str>) -> Result<Value, ApiError> {
     };
     let layers = json!({
         "image": layer(vec!["src"], json!({"src": {"type": "string"}, "fit": {"enum": ["contain", "cover", "fill"]}, "crop": {"type": "object"}})),
-        "text": layer(vec!["text", "font_size", "weight", "align", "color"], json!({"text": {"type": "string"}, "font_size": {"type": "number"}, "weight": {"enum": ["regular", "bold"]}, "align": {"enum": ["left", "center", "right"]}, "color": {"type": "string"}})),
+        "text": layer(vec!["text", "font_size", "color"], json!({"text": {"type": "string"}, "font_size": {"type": "number"}, "weight": {"enum": ["regular", "bold"]}, "align": {"enum": ["left", "center", "right"]}, "color": {"type": "string"}})),
         "solid": layer(vec!["fill"], json!({"fill": {"type": "string"}})),
         "box": layer(Vec::new(), json!({})),
     });
@@ -552,28 +841,34 @@ fn op_names() -> Vec<&'static str> {
     ]
 }
 
-fn checked_render_path(project: &Path, requested: &Path) -> Result<PathBuf, ApiError> {
+fn checked_render_path(
+    project: &Path,
+    requested: &Path,
+    workspace: Option<&Path>,
+) -> Result<PathBuf, ApiError> {
     if requested
         .components()
         .any(|component| matches!(component, Component::ParentDir))
     {
         return Err(validation("render output may not contain .. segments"));
     }
+    let current_dir = std::env::current_dir().map_err(StoreError::from)?;
+    let relative_root = workspace.unwrap_or(&current_dir);
     let requested = if requested.is_absolute() {
         requested.to_path_buf()
     } else {
-        std::env::current_dir()
-            .map_err(StoreError::from)?
-            .join(requested)
+        relative_root.join(requested)
     };
     let project_input = if project.is_absolute() {
         project.to_path_buf()
     } else {
-        std::env::current_dir()
-            .map_err(StoreError::from)?
-            .join(project)
+        current_dir.join(project)
     };
     let project = fs::canonicalize(&project_input).map_err(StoreError::from)?;
+    let workspace = workspace
+        .map(fs::canonicalize)
+        .transpose()
+        .map_err(StoreError::from)?;
     let parent = requested
         .parent()
         .ok_or_else(|| validation("render output has no parent directory"))?;
@@ -582,17 +877,13 @@ fn checked_render_path(project: &Path, requested: &Path) -> Result<PathBuf, ApiE
     let cache = project.join(".cache");
     let cache_is_real = cache
         .symlink_metadata()
-        .map(|metadata| !metadata.file_type().is_symlink())
-        .unwrap_or(false);
+        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
+    let real_cache = cache_is_real
+        .then(|| fs::canonicalize(&cache))
+        .transpose()
+        .map_err(StoreError::from)?;
     if !cache_is_real && requested.starts_with(project_input.join(".cache")) {
         return Err(validation("render output parent must not be a symlink"));
-    }
-    if has_project_ancestor(&real_existing_parent, &project)?
-        && (!cache_is_real || !real_existing_parent.starts_with(&cache))
-    {
-        return Err(validation(
-            "render output inside a project must be under a real .cache/ directory",
-        ));
     }
     if requested
         .symlink_metadata()
@@ -600,6 +891,12 @@ fn checked_render_path(project: &Path, requested: &Path) -> Result<PathBuf, ApiE
     {
         return Err(validation("render output must not be a symlink"));
     }
+    validate_render_parent(
+        &real_existing_parent,
+        &project,
+        real_cache.as_deref(),
+        workspace.as_deref(),
+    )?;
     if existing_output_aliases_protected_file(&project, &requested)? {
         return Err(validation(
             "render output must not overwrite project.json, history/, or sources/",
@@ -607,13 +904,12 @@ fn checked_render_path(project: &Path, requested: &Path) -> Result<PathBuf, ApiE
     }
     fs::create_dir_all(parent).map_err(StoreError::from)?;
     let real_parent = fs::canonicalize(parent).map_err(StoreError::from)?;
-    if has_project_ancestor(&real_parent, &project)?
-        && (!cache_is_real || !real_parent.starts_with(&cache))
-    {
-        return Err(validation(
-            "render output inside a project must be under a real .cache/ directory",
-        ));
-    }
+    validate_render_parent(
+        &real_parent,
+        &project,
+        real_cache.as_deref(),
+        workspace.as_deref(),
+    )?;
     if existing_output_aliases_protected_file(&project, &requested)? {
         return Err(validation(
             "render output must not overwrite project.json, history/, or sources/",
@@ -628,9 +924,41 @@ fn nearest_existing_ancestor(path: &Path) -> Result<&Path, ApiError> {
         .ok_or_else(|| validation("render output has no existing parent"))
 }
 
-fn has_project_ancestor(path: &Path, project: &Path) -> Result<bool, ApiError> {
+fn validate_render_parent(
+    parent: &Path,
+    project: &Path,
+    cache: Option<&Path>,
+    workspace: Option<&Path>,
+) -> Result<(), ApiError> {
+    if let Some(workspace) = workspace
+        && !has_ancestor_identity(parent, workspace)?
+    {
+        return Err(validation(
+            "render output must stay inside the MCP workspace",
+        ));
+    }
+    for ancestor in parent.ancestors() {
+        let document = ancestor.join("project.json");
+        if !document.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            continue;
+        }
+        let named_project = same_filesystem_identity(ancestor, project)?;
+        let in_named_cache = cache
+            .map(|cache| has_ancestor_identity(parent, cache))
+            .transpose()?
+            .unwrap_or(false);
+        if !named_project || !in_named_cache {
+            return Err(validation(
+                "render output inside a project must be under the named project's real .cache/ directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn has_ancestor_identity(path: &Path, expected: &Path) -> Result<bool, ApiError> {
     for ancestor in path.ancestors() {
-        if same_filesystem_identity(ancestor, project)? {
+        if same_filesystem_identity(ancestor, expected)? {
             return Ok(true);
         }
     }
@@ -725,14 +1053,8 @@ fn project_ids(project: &Project) -> BTreeSet<String> {
     }
     ids
 }
-fn created_ids(before: &BTreeSet<String>, after: &BTreeSet<String>) -> Map<String, Value> {
-    after
-        .difference(before)
-        .filter_map(|id| {
-            id.split_once('-')
-                .map(|(kind, _)| (kind.to_owned(), Value::String(id.clone())))
-        })
-        .collect()
+fn created_ids(before: &BTreeSet<String>, after: &BTreeSet<String>) -> Vec<String> {
+    after.difference(before).cloned().collect()
 }
 pub fn map_error(error: ApiError) -> Value {
     let (kind, message, hint, valid, issues) = match error {
