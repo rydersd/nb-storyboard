@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand};
     version
 )]
 pub struct Cli {
-    #[arg(long, global = true, help = "Print readable, indented JSON")]
+    #[arg(long, global = true, help = "Print readable text for people")]
     pub pretty: bool,
     #[command(subcommand)]
     pub command: Command,
@@ -23,6 +23,8 @@ pub struct WriteArgs {
     pub base_version: String,
     #[arg(long, help = "Author: human or agent:NAME; falls back to NB_AUTHOR")]
     pub author: Option<String>,
+    #[arg(long, help = "Optional history note for this write")]
+    pub note: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -42,7 +44,26 @@ pub enum Command {
     #[command(about = "Copy a file into sources/")]
     Import(ImportArgs),
     #[command(about = "Scan source files and their uses")]
-    Sources { dir: PathBuf },
+    Sources {
+        #[arg(help = "Project folder")]
+        dir: PathBuf,
+    },
+    #[command(about = "Add a take to a shot")]
+    AddTake(AddTakeArgs),
+    #[command(about = "Add a named alternative cut")]
+    AddCut(AddCutArgs),
+    #[command(about = "Rename a cut")]
+    UpdateCut(UpdateCutArgs),
+    #[command(about = "Remove a cut")]
+    RemoveCut(RemoveCutArgs),
+    #[command(about = "Add a shot or nested-cut clip")]
+    AddClip(AddClipArgs),
+    #[command(about = "Update a clip take or source")]
+    UpdateClip(UpdateClipArgs),
+    #[command(about = "Remove a clip")]
+    RemoveClip(RemoveClipArgs),
+    #[command(about = "Set a shot's story fields")]
+    SetShot(SetShotArgs),
     #[command(about = "Move a shot to a scene")]
     MoveShot(MoveShotArgs),
     #[command(about = "Choose a shot's take")]
@@ -68,7 +89,7 @@ pub enum Command {
     #[command(about = "List sticky notes")]
     Notes(NotesArgs),
     #[command(about = "Print public operation and layer shapes")]
-    Schema,
+    Schema(SchemaArgs),
 }
 
 #[derive(Args)]
@@ -138,8 +159,8 @@ pub struct AddTextArgs {
     pub take: Option<String>,
     #[arg(long, help = "Panel id")]
     pub panel: Option<String>,
-    #[arg(long, help = "One-based sequence position to address")]
-    pub at: Option<usize>,
+    #[arg(long, help = "Sequence position, optionally followed by /PANEL")]
+    pub at: Option<String>,
     #[arg(long, help = "Text content")]
     pub text: String,
     #[arg(
@@ -175,9 +196,12 @@ pub struct AddImageArgs {
     pub take: Option<String>,
     #[arg(long, help = "Panel id")]
     pub panel: Option<String>,
-    #[arg(long, help = "One-based sequence position to address")]
-    pub at: Option<usize>,
-    #[arg(long, help = "Path below sources/")]
+    #[arg(long, help = "Sequence position, optionally followed by /PANEL")]
+    pub at: Option<String>,
+    #[arg(
+        long,
+        help = "Path below sources/, with or without the sources/ prefix"
+    )]
     pub src: String,
     #[arg(
         long,
@@ -212,6 +236,104 @@ pub struct ImportArgs {
     pub source: PathBuf,
     #[arg(long, help = "Destination below sources/")]
     pub destination: PathBuf,
+}
+#[derive(Args)]
+pub struct AddTakeArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Shot id")]
+    pub shot: String,
+    #[arg(long, help = "Take name")]
+    pub name: String,
+    #[arg(long, help = "Optional take id")]
+    pub id: Option<String>,
+    #[arg(long, help = "Zero-based insertion index")]
+    pub index: Option<usize>,
+}
+#[derive(Args)]
+pub struct AddCutArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Cut name")]
+    pub name: String,
+    #[arg(long, help = "Optional cut id")]
+    pub id: Option<String>,
+    #[arg(long, help = "Zero-based insertion index")]
+    pub index: Option<usize>,
+}
+#[derive(Args)]
+pub struct UpdateCutArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Cut id")]
+    pub cut: String,
+    #[arg(long, help = "New cut name")]
+    pub name: String,
+}
+#[derive(Args)]
+pub struct RemoveCutArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Cut id")]
+    pub cut: String,
+}
+#[derive(Args)]
+pub struct AddClipArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Owning cut id")]
+    pub cut: String,
+    #[arg(long, help = "Source shot id")]
+    pub shot: Option<String>,
+    #[arg(long, help = "Optional take id for a shot source")]
+    pub take: Option<String>,
+    #[arg(long = "nested-cut", help = "Source cut id")]
+    pub nested_cut: Option<String>,
+    #[arg(long, help = "Optional clip id")]
+    pub id: Option<String>,
+    #[arg(long, help = "Zero-based insertion index")]
+    pub index: Option<usize>,
+}
+#[derive(Args)]
+pub struct UpdateClipArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Owning cut id")]
+    pub cut: String,
+    #[arg(long, help = "Clip id")]
+    pub clip: String,
+    #[arg(long, help = "Take id for this shot clip")]
+    pub take: Option<String>,
+}
+#[derive(Args)]
+pub struct RemoveClipArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Owning cut id")]
+    pub cut: String,
+    #[arg(long, help = "Clip id")]
+    pub clip: String,
+}
+#[derive(Args)]
+pub struct SetShotArgs {
+    #[command(flatten)]
+    pub write: WriteArgs,
+    #[arg(long, help = "Shot id")]
+    pub shot: String,
+    #[arg(long, help = "Shot title")]
+    pub title: Option<String>,
+    #[arg(long, help = "Action text")]
+    pub action: Option<String>,
+    #[arg(long, help = "Dialogue text")]
+    pub dialogue: Option<String>,
+    #[arg(long, help = "Speaker name")]
+    pub speaker: Option<String>,
+    #[arg(long, help = "Camera direction")]
+    pub camera: Option<String>,
+    #[arg(long, help = "Production notes")]
+    pub notes: Option<String>,
+    #[arg(long, help = "Duration in seconds")]
+    pub duration: Option<f64>,
 }
 #[derive(Args)]
 pub struct MoveShotArgs {
@@ -281,8 +403,8 @@ pub struct PanelImageArgs {
     pub take: Option<String>,
     #[arg(long, help = "Panel id")]
     pub panel: Option<String>,
-    #[arg(long, help = "One-based sequence position to address")]
-    pub at: Option<usize>,
+    #[arg(long, help = "Sequence position, optionally followed by /PANEL")]
+    pub at: Option<String>,
     #[arg(long, default_value_t = 960, help = "Output width")]
     pub width: u32,
     #[arg(long, default_value = "stage", help = "Render mode: stage or board")]
@@ -344,4 +466,9 @@ pub struct NotesArgs {
     pub resolved: bool,
     #[arg(long, help = "Only unresolved notes")]
     pub unresolved: bool,
+}
+#[derive(Args)]
+pub struct SchemaArgs {
+    #[arg(help = "Optional snake_case operation name")]
+    pub op: Option<String>,
 }

@@ -143,8 +143,10 @@ fn commit_locked(
     let mut candidate = project.clone();
     let mut inverses = Vec::new();
     let mut ours = Vec::new();
+    let mut created = Vec::new();
     for op in &ops {
         let applied = apply(&mut candidate, op).map_err(CommitError::Op)?;
+        created.extend(applied.created_ids);
         inverses.splice(0..0, applied.inverse);
         ours.extend(applied.footprints);
     }
@@ -196,7 +198,9 @@ fn commit_locked(
         Vec::new()
     };
     let bytes = serialize_project(&candidate).map_err(CommitError::Store)?;
-    let summary = note.clone().unwrap_or_else(|| summary_for(&intervening));
+    let summary = note
+        .clone()
+        .unwrap_or_else(|| summary_for(&ops, &created, &intervening));
     let record = CommitRecord {
         version: version_of(&bytes),
         parent: current_version,
@@ -624,12 +628,52 @@ fn recovered_author() -> Author {
         extra: Map::new(),
     }
 }
-fn summary_for(intervening: &[CommitRecord]) -> String {
-    if intervening.is_empty() {
-        "project update".into()
+fn summary_for(ops: &[Op], created: &[String], intervening: &[CommitRecord]) -> String {
+    let prefix = if intervening.is_empty() {
+        ""
     } else {
-        "rebased project update".into()
-    }
+        "rebased "
+    };
+    let created = |kind: &str| {
+        created
+            .iter()
+            .find(|id| id.starts_with(kind))
+            .cloned()
+            .unwrap_or_else(|| kind.trim_end_matches('-').into())
+    };
+    let detail = match ops {
+        [Op::AddScene { id, .. }] => format!(
+            "add scene {}",
+            id.clone().unwrap_or_else(|| created("scene-"))
+        ),
+        [Op::AddShot { scene, id, .. }] => format!(
+            "add shot {} to {scene}",
+            id.clone().unwrap_or_else(|| created("shot-"))
+        ),
+        [Op::AddTake { shot, id, .. }] => format!(
+            "add take {} to {shot}",
+            id.clone().unwrap_or_else(|| created("take-"))
+        ),
+        [Op::AddPanel { shot, take, id, .. }] => format!(
+            "add panel {} to {shot}/{take}",
+            id.clone().unwrap_or_else(|| created("panel-"))
+        ),
+        [Op::AddCut { id, .. }] => {
+            format!("add cut {}", id.clone().unwrap_or_else(|| created("cut-")))
+        }
+        [Op::AddClip { cut, id, .. }] => format!(
+            "add clip {} to {cut}",
+            id.clone().unwrap_or_else(|| created("clip-"))
+        ),
+        [Op::RemoveShot { shot }] => format!("remove shot {shot}"),
+        [Op::RemoveCut { cut }] => format!("remove cut {cut}"),
+        [Op::RemoveClip { cut, clip }] => format!("remove clip {clip} from {cut}"),
+        [Op::UpdateShot { shot, .. }] => format!("update shot {shot}"),
+        [Op::UpdateCut { cut, .. }] => format!("update cut {cut}"),
+        [Op::UpdateClip { cut, clip, .. }] => format!("update clip {clip} in {cut}"),
+        _ => "project update".into(),
+    };
+    format!("{prefix}{detail}")
 }
 
 fn expected_after_last_record(dir: &Path, record: &CommitRecord) -> Option<Project> {

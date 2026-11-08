@@ -1,11 +1,21 @@
-use std::path::Path;
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Component, Path, PathBuf},
+};
 
-use serde_json::{Value, json};
-use storyboard_core::{AgentAuthor, Author, Format, Op, OpError, ValidationIssue};
-use storyboard_store::{CommitError, StoreError, commit, create, undo};
+use serde_json::{Map, Value, json};
+use storyboard_core::{
+    AgentAuthor, Author, Format, Op, OpError, Pin, Project, RenderMode, ValidationIssue,
+    compile_active, compile_cut, render_cut_sheet, render_panel,
+};
+use storyboard_store::{CommitError, StoreError, commit, create, open, undo};
+
+use crate::args::{CutSheetArgs, PanelImageArgs};
 
 #[derive(Debug)]
 pub enum ApiError {
+    MissingBaseVersion,
     Validation { message: String, valid: Vec<String> },
     Op(OpError),
     Commit(CommitError),
@@ -105,12 +115,27 @@ pub fn commit_ops(
     base_version: &str,
     ops: Vec<Op>,
     author: Author,
+    note: Option<String>,
 ) -> Result<Value, ApiError> {
     for op in &ops {
         op.check_public()?;
+        if op
+            .sticky_authors()
+            .into_iter()
+            .any(|sticky_author| sticky_author != &author)
+        {
+            return Err(validation(
+                "a write may only create stickies under its own author",
+            ));
+        }
     }
-    let record = commit(dir, base_version, ops, author, None)?;
-    Ok(json!({ "version": record.version, "summary": record.summary, "rebased": record.rebased }))
+    let before = project_ids(&open(dir)?.project);
+    let record = commit(dir, base_version, ops, author, note)?;
+    let after = project_ids(&open(dir)?.project);
+    let ids = created_ids(&before, &after);
+    Ok(
+        json!({ "version": record.version, "summary": record.summary, "rebased": record.rebased, "ids": ids }),
+    )
 }
 pub fn undo_ops(
     dir: &Path,
@@ -121,8 +146,475 @@ pub fn undo_ops(
     let record = undo(dir, base_version, author, steps)?;
     Ok(json!({ "version": record.version, "summary": record.summary, "rebased": record.rebased }))
 }
+
+pub fn parse_pin(value: &str) -> Result<Pin, ApiError> {
+    Pin::parse(value).map_err(|message| {
+        options(
+            message,
+            [
+                "none",
+                "scene:S",
+                "shot:H",
+                "take:H/T",
+                "panel:H/T/P",
+                "layer:H/T/P/L",
+                "clip:C/K",
+            ],
+        )
+    })
+}
+
+pub fn target(
+    project: &Project,
+    shot: Option<String>,
+    take: Option<String>,
+    panel: Option<String>,
+    at: Option<&str>,
+) -> Result<(String, String, String), ApiError> {
+    if let Some(at) = at {
+        if shot.is_some() || take.is_some() || panel.is_some() {
+            return Err(validation(
+                "--at cannot be combined with --shot, --take, or --panel",
+            ));
+        }
+        let (position, panel_selector) = at
+            .split_once('/')
+            .map_or((at, None), |(position, panel)| (position, Some(panel)));
+        let position: usize = position
+            .parse()
+            .map_err(|_| validation("--at starts at 1 and may use POSITION/PANEL"))?;
+        let sequence = compile_active(project)?;
+        let range = format!("1..={}", sequence.items.len());
+        let item = position
+            .checked_sub(1)
+            .and_then(|index| sequence.items.get(index))
+            .ok_or_else(|| {
+                options(
+                    "--at is beyond the active sequence",
+                    [range.as_str(), "POSITION/PANEL"],
+                )
+            })?;
+        let take_object = project
+            .scenes
+            .iter()
+            .flat_map(|scene| &scene.shots)
+            .find(|candidate| candidate.id == item.shot)
+            .and_then(|shot| {
+                shot.takes
+                    .iter()
+                    .find(|candidate| candidate.id == item.take)
+            })
+            .ok_or_else(|| validation("selected sequence item has no take"))?;
+        let panel = match panel_selector {
+            None => take_object.panels.first(),
+            Some(selector) => selector
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| take_object.panels.get(index))
+                .or_else(|| {
+                    take_object
+                        .panels
+                        .iter()
+                        .find(|candidate| candidate.id == selector)
+                }),
+        }
+        .ok_or_else(|| {
+            options(
+                "selected sequence item has no matching panel",
+                take_object.panels.iter().map(|panel| panel.id.as_str()),
+            )
+        })?;
+        return Ok((item.shot.clone(), item.take.clone(), panel.id.clone()));
+    }
+    match (shot, take, panel) {
+        (Some(shot), Some(take), Some(panel)) => {
+            let resolved_panel = project
+                .scenes
+                .iter()
+                .flat_map(|scene| &scene.shots)
+                .find(|candidate| candidate.id == shot)
+                .and_then(|shot| shot.takes.iter().find(|candidate| candidate.id == take))
+                .and_then(|take| {
+                    take.panels
+                        .iter()
+                        .find(|candidate| candidate.id == panel)
+                        .map(|panel| panel.id.clone())
+                        .or_else(|| {
+                            panel
+                                .strip_prefix("panel-")
+                                .and_then(|index| index.parse::<usize>().ok())
+                                .and_then(|index| index.checked_sub(1))
+                                .and_then(|index| take.panels.get(index))
+                                .map(|panel| panel.id.clone())
+                        })
+                })
+                .unwrap_or(panel);
+            Ok((shot, take, resolved_panel))
+        }
+        _ => Err(validation(
+            "provide --shot, --take, and --panel, or provide --at",
+        )),
+    }
+}
+
+pub fn show(dir: &Path, cut: Option<&str>) -> Result<Value, ApiError> {
+    let loaded = open(dir)?;
+    if let Some(cut) = cut
+        && !loaded
+            .project
+            .cuts
+            .iter()
+            .any(|candidate| candidate.id == cut)
+    {
+        let valid: Vec<_> = loaded
+            .project
+            .cuts
+            .iter()
+            .map(|candidate| candidate.id.as_str())
+            .collect();
+        return Err(options(
+            "unknown cut",
+            if valid.is_empty() {
+                vec!["no cuts defined"]
+            } else {
+                valid
+            },
+        ));
+    }
+    let sequence = match cut {
+        Some(cut) => compile_cut(&loaded.project, cut)?,
+        None => compile_active(&loaded.project)?,
+    };
+    let shots: Vec<_> = sequence.items.iter().enumerate().map(|(index, item)| {
+        let shot = loaded.project.scenes.iter().flat_map(|scene| &scene.shots).find(|shot| shot.id == item.shot);
+        json!({"position": index + 1, "start": item.start, "end": item.end, "shot": item.shot, "take": item.take, "title": shot.map(|shot| shot.title.clone()).unwrap_or_default(), "duration": shot.map(|shot| shot.duration).unwrap_or_default(), "offset": item.offset, "clip": item.clip})
+    }).collect();
+    let scenes: Vec<_> = loaded.project.scenes.iter().map(|scene| json!({"id": scene.id, "title": scene.title, "shots": scene.shots.iter().map(|shot| json!({"id": shot.id, "title": shot.title, "duration": shot.duration, "action": shot.action, "dialogue": shot.dialogue, "notes": shot.notes, "selected_take": shot.selected_take, "takes": shot.takes.iter().map(|take| json!({"id": take.id, "name": take.name, "panels": take.panels.len()})).collect::<Vec<_>>() })).collect::<Vec<_>>() })).collect();
+    let warnings: Vec<_> = sequence
+        .warnings
+        .iter()
+        .map(|warning| json!({"field": warning.field, "message": warning.message}))
+        .collect();
+    Ok(
+        json!({"version": loaded.version, "frames": sequence.frames, "scenes": scenes, "shots": shots, "warnings": warnings}),
+    )
+}
+
+pub fn panel_image(args: PanelImageArgs) -> Result<Value, ApiError> {
+    let loaded = open(&args.dir)?;
+    let (shot, take, panel) = target(
+        &loaded.project,
+        args.shot,
+        args.take,
+        args.panel,
+        args.at.as_deref(),
+    )?;
+    let mode = match args.mode.as_str() {
+        "stage" => RenderMode::Stage,
+        "board" => RenderMode::Board,
+        _ => return Err(options("mode must be stage or board", ["stage", "board"])),
+    };
+    let rendered = render_panel(
+        &loaded.project,
+        &args.dir,
+        &shot,
+        &take,
+        &panel,
+        args.width,
+        mode,
+    )?;
+    let path = args.out.unwrap_or_else(|| {
+        args.dir.join(".cache").join(format!(
+            "panel-{}-{}-{}.png",
+            encode_id(&shot),
+            encode_id(&take),
+            encode_id(&panel)
+        ))
+    });
+    let path = checked_render_path(&args.dir, &path)?;
+    fs::write(&path, rendered.png).map_err(StoreError::from)?;
+    Ok(
+        json!({"path": path, "width": rendered.width, "height": rendered.height, "warnings": rendered.warnings}),
+    )
+}
+
+pub fn cut_sheet(args: CutSheetArgs) -> Result<Value, ApiError> {
+    let loaded = open(&args.dir)?;
+    if let Some(cut) = args.cut.as_deref()
+        && !loaded
+            .project
+            .cuts
+            .iter()
+            .any(|candidate| candidate.id == cut)
+    {
+        let valid: Vec<_> = loaded
+            .project
+            .cuts
+            .iter()
+            .map(|candidate| candidate.id.as_str())
+            .collect();
+        return Err(options(
+            "unknown cut",
+            if valid.is_empty() {
+                vec!["no cuts defined"]
+            } else {
+                valid
+            },
+        ));
+    }
+    let sequence = match args.cut.as_deref() {
+        Some(cut) => compile_cut(&loaded.project, cut)?,
+        None => compile_active(&loaded.project)?,
+    };
+    let rendered = render_cut_sheet(&loaded.project, &args.dir, &sequence, args.width)?;
+    let path = checked_render_path(&args.dir, &args.out)?;
+    fs::write(&path, rendered.png).map_err(StoreError::from)?;
+    Ok(
+        json!({"path": path, "width": rendered.width, "height": rendered.height, "warnings": rendered.warnings}),
+    )
+}
+
+pub fn schema(op: Option<&str>) -> Result<Value, ApiError> {
+    let schema = serde_json::to_value(schemars::schema_for!(Op))
+        .map_err(|error| validation(error.to_string()))?;
+    if let Some(op) = op {
+        let variants = schema
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .ok_or_else(|| validation("operation schema has no variants"))?;
+        let shape = variants
+            .iter()
+            .find(|shape| {
+                shape
+                    .get("properties")
+                    .and_then(|properties| properties.get(op))
+                    .is_some()
+            })
+            .cloned()
+            .ok_or_else(|| options("unknown operation", op_names()))?;
+        return Ok(json!({"op": shape}));
+    }
+    let layers = serde_json::to_value(schemars::schema_for!(storyboard_core::Layer))
+        .map_err(|error| validation(error.to_string()))?;
+    Ok(json!({"ops": schema, "layers": layers}))
+}
+
+pub fn pretty_show(value: &Value) -> String {
+    let mut output = String::from("SCENES\n");
+    for scene in value
+        .get("scenes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        output.push_str(&format!(
+            "\n{}  {}\n",
+            scene["id"].as_str().unwrap_or("scene"),
+            scene["title"].as_str().unwrap_or("")
+        ));
+        for shot in scene
+            .get("shots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            output.push_str(&format!(
+                "  {}  {} ({:.2}s)\n",
+                shot["id"].as_str().unwrap_or("shot"),
+                shot["title"].as_str().unwrap_or(""),
+                shot["duration"].as_f64().unwrap_or_default()
+            ));
+            if let Some(action) = shot["action"].as_str().filter(|value| !value.is_empty()) {
+                output.push_str(&format!("    action: {action}\n"));
+            }
+            if let Some(dialogue) = shot["dialogue"].as_str().filter(|value| !value.is_empty()) {
+                output.push_str(&format!("    dialogue: {dialogue}\n"));
+            }
+            if let Some(notes) = shot["notes"].as_str().filter(|value| !value.is_empty()) {
+                output.push_str(&format!("    notes: {notes}\n"));
+            }
+            for take in shot
+                .get("takes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                output.push_str(&format!(
+                    "    take {}  {} ({} panels)\n",
+                    take["id"].as_str().unwrap_or("take"),
+                    take["name"].as_str().unwrap_or(""),
+                    take["panels"].as_u64().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    output
+}
+
+fn op_names() -> Vec<&'static str> {
+    vec![
+        "add_scene",
+        "remove_scene",
+        "move_scene",
+        "update_scene",
+        "add_shot",
+        "remove_shot",
+        "move_shot",
+        "update_shot",
+        "add_take",
+        "remove_take",
+        "move_take",
+        "update_take",
+        "select_take",
+        "duplicate_take",
+        "add_panel",
+        "remove_panel",
+        "move_panel",
+        "update_panel",
+        "add_layer",
+        "remove_layer",
+        "move_layer",
+        "update_layer",
+        "add_sticky",
+        "remove_sticky",
+        "move_sticky",
+        "update_sticky",
+        "add_clip",
+        "remove_clip",
+        "reorder_clip",
+        "update_clip",
+        "add_cut",
+        "update_cut",
+        "remove_cut",
+        "set_active_cut",
+        "move_shot_between_scenes",
+        "add_ref",
+        "remove_ref",
+        "resolve_sticky",
+        "reply_sticky",
+        "move_node",
+    ]
+}
+
+fn checked_render_path(project: &Path, requested: &Path) -> Result<PathBuf, ApiError> {
+    if requested
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(validation("render output may not contain .. segments"));
+    }
+    let requested = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(StoreError::from)?
+            .join(requested)
+    };
+    let project = if project.is_absolute() {
+        project.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(StoreError::from)?
+            .join(project)
+    };
+    if requested.starts_with(&project) {
+        let cache = project.join(".cache");
+        if !requested.starts_with(&cache) {
+            return Err(validation(
+                "render output inside a project must be under .cache/",
+            ));
+        }
+        reject_symlink(&cache)?;
+        let parent = requested
+            .parent()
+            .ok_or_else(|| validation("render output has no parent directory"))?;
+        fs::create_dir_all(parent).map_err(StoreError::from)?;
+        reject_symlink_parents_between(parent, &project)?;
+    } else if let Some(parent) = requested.parent() {
+        fs::create_dir_all(parent).map_err(StoreError::from)?;
+    }
+    if requested
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err(validation("render output must not be a symlink"));
+    }
+    Ok(requested)
+}
+
+fn reject_symlink(path: &Path) -> Result<(), ApiError> {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        Err(validation("render output parent must not be a symlink"))
+    } else {
+        Ok(())
+    }
+}
+fn reject_symlink_parents_between(path: &Path, project: &Path) -> Result<(), ApiError> {
+    for ancestor in path
+        .ancestors()
+        .take_while(|ancestor| ancestor.starts_with(project))
+    {
+        reject_symlink(ancestor)?;
+    }
+    Ok(())
+}
+fn encode_id(id: &str) -> String {
+    id.as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn project_ids(project: &Project) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for scene in &project.scenes {
+        ids.insert(scene.id.clone());
+        for shot in &scene.shots {
+            ids.insert(shot.id.clone());
+            for take in &shot.takes {
+                ids.insert(take.id.clone());
+                for panel in &take.panels {
+                    ids.insert(panel.id.clone());
+                    for layer in &panel.layers {
+                        ids.insert(layer.id.clone());
+                    }
+                }
+            }
+        }
+    }
+    for cut in &project.cuts {
+        ids.insert(cut.id.clone());
+        for clip in &cut.clips {
+            ids.insert(clip.id.clone());
+        }
+    }
+    for sticky in &project.stickies {
+        ids.insert(sticky.id.clone());
+    }
+    ids
+}
+fn created_ids(before: &BTreeSet<String>, after: &BTreeSet<String>) -> Map<String, Value> {
+    after
+        .difference(before)
+        .filter_map(|id| {
+            id.split_once('-')
+                .map(|(kind, _)| (kind.to_owned(), Value::String(id.clone())))
+        })
+        .collect()
+}
 pub fn map_error(error: ApiError) -> Value {
     let (kind, message, hint, valid, issues) = match error {
+        ApiError::MissingBaseVersion => (
+            "validation",
+            "a write requires --base-version".into(),
+            "run `storyboard show PROJECT` and copy its `version` value".into(),
+            Vec::new(),
+            Vec::new(),
+        ),
         ApiError::Validation { message, valid } => (
             "validation",
             message,
@@ -176,13 +668,20 @@ pub fn map_error(error: ApiError) -> Value {
             current_version,
             reason,
             intervening,
-        }) => (
-            "conflict",
-            reason,
-            "read the current version and retry the edit".into(),
-            Vec::new(),
-            vec![json!({"current_version": current_version, "intervening": intervening})],
-        ),
+        }) => {
+            let no_undo = reason == "not enough commits by this author to undo";
+            (
+                if no_undo { "not_found" } else { "conflict" },
+                reason,
+                if no_undo {
+                    "use storyboard history to find a commit by this author".into()
+                } else {
+                    "read the current version and retry the edit".into()
+                },
+                Vec::new(),
+                vec![json!({"current_version": current_version, "intervening": intervening})],
+            )
+        }
         ApiError::Commit(error) => (
             "commit",
             error.to_string(),

@@ -8,9 +8,10 @@ fn main() {
     match Cli::try_parse() {
         Ok(cli) => {
             let pretty = cli.pretty;
+            let is_show = matches!(cli.command, storyboard_cli::args::Command::Show(_));
             match commands::run(cli.command) {
-                Ok(value) => print(value, pretty, 0),
-                Err(error) => print(ops_api::map_error(error), pretty, 1),
+                Ok(value) => print(value, pretty, is_show, 0),
+                Err(error) => print(ops_api::map_error(error), pretty, false, 1),
             }
         }
         Err(error)
@@ -21,17 +22,29 @@ fn main() {
         {
             let _ = error.print();
         }
-        Err(error) => print(
-            ops_api::map_error(ops_api::validation(error.to_string())),
-            false,
-            2,
-        ),
+        Err(error) => {
+            let message = error.to_string();
+            let mapped = if message.contains("--base-version") {
+                ops_api::ApiError::MissingBaseVersion
+            } else {
+                ops_api::validation(message)
+            };
+            print(ops_api::map_error(mapped), false, false, 2)
+        }
     };
 }
 
-fn print(value: serde_json::Value, pretty: bool, code: i32) {
-    let encoded = if pretty { serde_json::to_string_pretty(&value) } else { serde_json::to_string(&value) }
-        .unwrap_or_else(|error| json!({"error": {"kind": "serialization", "message": error.to_string(), "hint": "report this error"}}).to_string());
+fn print(value: serde_json::Value, pretty: bool, is_show: bool, code: i32) {
+    let encoded = if pretty && is_show {
+        ops_api::pretty_show(&value)
+    } else {
+        let result = if pretty {
+            serde_json::to_string_pretty(&value)
+        } else {
+            serde_json::to_string(&value)
+        };
+        result.unwrap_or_else(|error| json!({"error": {"kind": "serialization", "message": error.to_string(), "hint": "report this error"}}).to_string())
+    };
     let output = if code == 0 {
         &mut std::io::stdout() as &mut dyn Write
     } else {
