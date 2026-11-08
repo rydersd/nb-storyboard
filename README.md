@@ -86,6 +86,8 @@ VERSION="$(version "$WORKSPACE/sticky.json")"
 
 The render commands write `panel.png` and `cut-sheet.png` under the project's disposable `.cache/` directory. `show --pretty` prints the resulting sequence rather than requiring a JSON editor.
 
+Use `move-shot-to-scene` to move a shot between scenes and `reorder-shot` to change its position within one scene. Cuts use the parallel `reorder-clip` verb. Run `storyboard <verb> --help` for the required ids and base version.
+
 ## Connect an agent over MCP
 
 The server uses standard input and output. It is not registered automatically; choose a workspace whose children are storyboard projects.
@@ -104,7 +106,9 @@ command = "/absolute/path/to/storyboard-aarch64-apple-darwin/storyboard"
 args = ["mcp", "/absolute/path/to/storyboard-workspace"]
 ```
 
-Both clients can read with `show`, `notes`, `history`, and `schema`; writes use the `base_version` returned by the previous read or write. Stickies are the shared note channel. The walkthrough's MCP evidence exercises the server directly over stdio, but no real Claude Code or Codex registration has run.
+Both clients can read with `show`, `describe` (a panel's layers, text and timing), `notes`, `history`, and `schema`; writes use the `base_version` returned by the previous read or write. Stickies are the shared note channel. The walkthrough's MCP evidence exercises the server directly over stdio, but no real Claude Code or Codex registration has run.
+
+Law 7, Honest authorship, is enforced at the MCP boundary: an MCP client can create stickies only under its own client identity. The local CLI deliberately trusts the explicit `--author` value (or `NB_AUTHOR`), because the person invoking a local process controls that identity.
 
 ## License
 
