@@ -21,7 +21,7 @@ pub(super) fn panel_png(state: &State, query: &HashMap<String, String>) -> Bytes
             content_type: "image/png",
             body: png,
             extra: vec![
-                header("Cache-Control", "private, max-age=31536000, immutable"),
+                header("Cache-Control", "no-store"),
                 header("X-Render-Warnings", &warnings),
             ],
         },
