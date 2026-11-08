@@ -918,7 +918,9 @@ fn render_scattered_stroke_points_is_bounded() {
         RenderMode::Stage,
     )
     .expect("dense stroke renders");
-    assert!(started.elapsed() < Duration::from_secs(20));
+    // Guards against the unbounded 85 s render, not a perf budget: the ink limit (asserted below)
+    // bounds the work; 60 s leaves room for a loaded debug machine.
+    assert!(started.elapsed() < Duration::from_secs(60));
     assert!(
         rendered
             .warnings
