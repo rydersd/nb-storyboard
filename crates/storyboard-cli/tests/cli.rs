@@ -21,10 +21,12 @@ fn json(command: &mut Command) -> Value {
 fn new_project() -> (TempDir, std::path::PathBuf, String) {
     let workspace = TempDir::new().expect("temporary workspace");
     let dir = workspace.path().join("story");
-    let created = json(
-        storyboard()
-            .args(["new", dir.to_str().expect("UTF-8 path"), "--title", "Four shots"]),
-    );
+    let created = json(storyboard().args([
+        "new",
+        dir.to_str().expect("UTF-8 path"),
+        "--title",
+        "Four shots",
+    ]));
     let version = created["version"].as_str().expect("version").to_owned();
     (workspace, dir, version)
 }
@@ -46,7 +48,11 @@ fn cli_walkthrough_builds_four_shots_without_json() {
     let (_workspace, dir, mut version) = new_project();
     version = write(&dir, &version, &["add-scene", "--title", "Opening"]);
     for title in ["Arrival", "Question", "Decision", "Exit"] {
-        version = write(&dir, &version, &["add-shot", "--scene", "scene-1", "--title", title]);
+        version = write(
+            &dir,
+            &version,
+            &["add-shot", "--scene", "scene-1", "--title", title],
+        );
     }
 
     let shown = json(storyboard().args(["show", dir.to_str().expect("UTF-8 path")]));
@@ -71,16 +77,14 @@ fn cli_write_requires_author_or_nb_author() {
         .stderr(predicates::str::contains("\"hint\""));
 
     let mut command = storyboard();
-    command
-        .env("NB_AUTHOR", "human")
-        .args([
-            "add-scene",
-            dir.to_str().expect("UTF-8 path"),
-            "--base-version",
-            &version,
-            "--title",
-            "Opening",
-        ]);
+    command.env("NB_AUTHOR", "human").args([
+        "add-scene",
+        dir.to_str().expect("UTF-8 path"),
+        "--base-version",
+        &version,
+        "--title",
+        "Opening",
+    ]);
     assert!(json(&mut command)["version"].is_string());
 }
 
@@ -97,16 +101,24 @@ fn cli_undo_reverts_a_write() {
         "human",
     ]));
     assert!(undone["version"].is_string());
-    assert!(json(storyboard().args(["show", dir.to_str().expect("UTF-8 path")]))["shots"]
-        .as_array()
-        .expect("shots")
-        .is_empty());
+    assert!(
+        json(storyboard().args(["show", dir.to_str().expect("UTF-8 path")]))["shots"]
+            .as_array()
+            .expect("shots")
+            .is_empty()
+    );
 }
 
 #[test]
 fn cli_schema_and_errors_are_actionable() {
     let schema = json(storyboard().args(["schema"]));
-    assert!(schema["ops"].as_array().expect("ops").iter().any(|op| op == "add_scene"));
+    assert!(
+        schema["ops"]
+            .as_array()
+            .expect("ops")
+            .iter()
+            .any(|op| op == "add_scene")
+    );
     assert!(schema["layers"].get("text").is_some());
 
     let (_workspace, dir, version) = new_project();

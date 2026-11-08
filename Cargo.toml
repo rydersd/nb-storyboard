@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/storyboard-core", "crates/storyboard-store"]
+members = ["crates/storyboard-core", "crates/storyboard-store", "crates/storyboard-cli"]
 resolver = "3"
 
 [workspace.package]

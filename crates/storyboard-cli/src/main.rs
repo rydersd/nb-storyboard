@@ -2,23 +2,17 @@ use std::io::Write;
 
 use clap::{Parser, error::ErrorKind};
 use serde_json::json;
-use storyboard_cli::{
-    args::{Cli, Command},
-    commands, mcp, ops_api,
-};
+use storyboard_cli::{args::Cli, commands, ops_api};
 
 fn main() {
-    let result = match Cli::try_parse() {
-        Ok(cli) => match cli.command {
-            Command::Mcp { workspace } => {
-                if let Err(error) = mcp::run(&workspace) {
-                    let response = ops_api::map_api_error(error);
-                    print_json(&response.body, response.exit_code);
-                }
-                return;
+    match Cli::try_parse() {
+        Ok(cli) => {
+            let pretty = cli.pretty;
+            match commands::run(cli.command) {
+                Ok(value) => print(value, pretty, 0),
+                Err(error) => print(ops_api::map_error(error), pretty, 1),
             }
-            command => commands::run(command, cli.author),
-        },
+        }
         Err(error)
             if matches!(
                 error.kind(),
@@ -26,27 +20,25 @@ fn main() {
             ) =>
         {
             let _ = error.print();
-            return;
         }
-        Err(error) => Err(ops_api::validation("arguments", error.to_string())),
+        Err(error) => print(
+            ops_api::map_error(ops_api::validation(error.to_string())),
+            false,
+            2,
+        ),
     };
-    match result {
-        Ok(value) => print_json(&value, 0),
-        Err(error) => {
-            let response = ops_api::map_api_error(error);
-            print_json(&response.body, response.exit_code);
-        }
-    }
 }
 
-fn print_json(value: &serde_json::Value, exit_code: i32) {
-    let encoded = serde_json::to_string(value).unwrap_or_else(|error| {
-        json!({ "error": { "kind": "serialization", "message": error.to_string() } }).to_string()
-    });
-    if exit_code == 0 {
-        let _ = writeln!(std::io::stdout().lock(), "{encoded}");
+fn print(value: serde_json::Value, pretty: bool, code: i32) {
+    let encoded = if pretty { serde_json::to_string_pretty(&value) } else { serde_json::to_string(&value) }
+        .unwrap_or_else(|error| json!({"error": {"kind": "serialization", "message": error.to_string(), "hint": "report this error"}}).to_string());
+    let output = if code == 0 {
+        &mut std::io::stdout() as &mut dyn Write
     } else {
-        let _ = writeln!(std::io::stderr().lock(), "{encoded}");
-        std::process::exit(exit_code);
+        &mut std::io::stderr() as &mut dyn Write
+    };
+    let _ = writeln!(output, "{encoded}");
+    if code != 0 {
+        std::process::exit(code);
     }
 }
