@@ -86,6 +86,18 @@ VERSION="$(version "$WORKSPACE/sticky.json")"
 
 The render commands write `panel.png` and `cut-sheet.png` under the project's disposable `.cache/` directory. `show --pretty` prints the resulting sequence rather than requiring a JSON editor.
 
+## Open the workbench
+
+The workbench is the browser interface: the story as a node graph, the selected shot's panels shown large, and stickies on the graph. It is built into the same binary, and needs nothing else installed.
+
+```sh
+"$STORYBOARD" serve "$WORKSPACE"
+```
+
+It listens on `127.0.0.1:7420` only (`--port` to change it, `--no-open` to skip opening the browser). Your edits land through the same validated operations the CLI and MCP use, as author `human`. When an agent writes to the same project, the open page updates without a reload. Stop it with Ctrl+C.
+
+To try it on sample material, `scripts/workbench-demo.sh /tmp/storyboard-demo "$STORYBOARD"` builds a small workspace with two projects.
+
 ## Connect an agent over MCP
 
 The server uses standard input and output. It is not registered automatically; choose a workspace whose children are storyboard projects.
