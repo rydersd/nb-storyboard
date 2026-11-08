@@ -931,3 +931,17 @@ fn law_determinism_cyclic_compile_terminates() {
         thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn law_round_trip_keeps_sticky_unknown_fields() {
+    let mut project = generated_project("roundtrip", false);
+    let unknown = json!({"nested": [1, 2, 3]});
+    project.stickies[0]
+        .extra
+        .insert("future_direct_sticky".into(), unknown.clone());
+
+    let wire = serde_json::to_value(&project).expect("serialize project with sticky extra");
+    assert_eq!(wire["stickies"][0]["future_direct_sticky"], unknown);
+    let rewritten: Project = serde_json::from_value(wire).expect("deserialize sticky extra");
+    assert_eq!(rewritten, project);
+}
