@@ -809,3 +809,28 @@ fn commit_error_implements_display() {
     let error = commit(directory.path(), &version, Vec::new(), human(), None).unwrap_err();
     assert!(!display(&error).is_empty());
 }
+
+#[test]
+fn workspace_index_lists_a_broken_project_instead_of_failing() {
+    let workspace_dir = tempfile::tempdir().expect("workspace");
+    create(&workspace_dir.path().join("good"), "Good", 24, format()).expect("create");
+    let broken = workspace_dir.path().join("broken");
+    fs::create_dir_all(&broken).expect("broken dir");
+    fs::write(broken.join("project.json"), b"").expect("empty document");
+
+    let workspace = open_workspace(workspace_dir.path()).expect("workspace");
+    let entries = index(&workspace).expect("one broken project must not hide the others");
+    assert_eq!(entries.len(), 2);
+    let good = entries.iter().find(|entry| entry.path == Path::new("good")).expect("good");
+    assert_eq!(good.title, "Good");
+    assert_eq!(good.problem, None);
+    let broken = entries
+        .iter()
+        .find(|entry| entry.path == Path::new("broken"))
+        .expect("broken project is listed");
+    assert!(
+        broken.problem.as_deref().is_some_and(|problem| problem.contains("project.json")),
+        "{:?}",
+        broken.problem
+    );
+}
