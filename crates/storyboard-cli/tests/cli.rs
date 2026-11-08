@@ -167,6 +167,40 @@ fn cli_readme_commands_are_real() {
 }
 
 #[test]
+fn cli_readme_mcp_setup_invokes_storyboard_mcp() {
+    let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))
+        .expect("read README");
+    let claude = readme
+        .lines()
+        .find(|line| line.starts_with("claude mcp add storyboard -- "))
+        .expect("README Claude MCP command");
+    let claude_command = claude
+        .split_once(" -- ")
+        .expect("Claude MCP command separator")
+        .1;
+    assert_eq!(claude_command, "\"$STORYBOARD\" mcp \"$WORKSPACE\"");
+
+    let codex_command = readme
+        .lines()
+        .find_map(|line| line.strip_prefix("command = \"").and_then(|line| line.strip_suffix('\"')))
+        .expect("README Codex command");
+    assert!(
+        codex_command.starts_with('/'),
+        "Codex command must name an absolute downloaded-binary path"
+    );
+    let codex_args = readme
+        .lines()
+        .find_map(|line| line.strip_prefix("args = "))
+        .expect("README Codex args");
+    assert_eq!(codex_args, "[\"mcp\", \"/absolute/path/to/storyboard-workspace\"]");
+
+    let help = storyboard().args(["mcp", "--help"]).output().expect("MCP help");
+    assert!(help.status.success(), "storyboard mcp must exist");
+    let typo = storyboard().args(["mpc", "--help"]).output().expect("typo help");
+    assert!(!typo.status.success(), "storyboard mpc must fail");
+}
+
+#[test]
 fn cli_walkthrough_builds_four_shots_without_json() {
     let (workspace, dir, mut version) = new_project();
     let added_scene = write(&dir, &version, &["add-scene", "--title", "Opening"]);

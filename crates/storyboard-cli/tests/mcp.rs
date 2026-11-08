@@ -194,6 +194,28 @@ fn mcp_panel_image_returns_image_block_and_refuses_project_json_output() {
 }
 
 #[test]
+fn mcp_panel_image_accepts_integer_at() {
+    let (workspace, project, version) = create_project();
+    let mut mcp = Mcp::start(workspace.path(), "Codex");
+    let scene = result(&mcp.tool(
+        "add_scene",
+        json!({"project": project, "base_version": version, "title": "Opening"}),
+    ));
+    let _shot = result(&mcp.tool(
+        "add_shot",
+        json!({"project": project, "base_version": scene["version"], "scene": "scene-1", "title": "Arrival"}),
+    ));
+    let rendered = mcp.tool(
+        "panel_image",
+        json!({"project": project, "at": 1, "width": 64, "mode": "stage"}),
+    );
+    assert_eq!(
+        rendered.pointer("/result/content/0/type"),
+        Some(&json!("image"))
+    );
+}
+
+#[test]
 fn mcp_writes_are_compact_and_default_author_from_client() {
     let (workspace, project, version) = create_project();
     let mut mcp = Mcp::start(workspace.path(), "Codex");
