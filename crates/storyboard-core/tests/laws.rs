@@ -13,7 +13,10 @@ use storyboard_core::{
 
 mod law_support;
 
-use law_support::{all_scene_ids, all_shot_ids, choose_target, project_strategy};
+use law_support::{
+    all_scene_ids, all_shot_ids, choose_target, drawable_project_strategy,
+    operation_project_strategy, project_strategy,
+};
 
 const SMALL: &str = include_str!("fixtures/small.json");
 const OP_COUNT: usize = 40;
@@ -890,7 +893,7 @@ proptest! {
 
     #[test]
     fn law_inverse(
-        generated in project_strategy(),
+        generated in operation_project_strategy(),
         agent_authored in any::<bool>(),
         selectors in prop::collection::vec(any::<u64>(), 1..9),
         depth in 1usize..4,
@@ -941,7 +944,7 @@ proptest! {
 
     #[test]
     fn law_validity(
-        generated in project_strategy(),
+        generated in operation_project_strategy(),
         agent_authored in any::<bool>(),
         selectors in prop::collection::vec(any::<u64>(), 1..9),
         depth in 1usize..4,
@@ -981,7 +984,7 @@ proptest! {
 
     #[test]
     fn law_drawable(
-        generated in project_strategy(),
+        generated in drawable_project_strategy(),
         title in "[A-Za-z0-9 ]{1,20}",
         color in prop::sample::select(vec!["#000000", "#123456", "white", "red"]),
         undecodable in prop::collection::vec(any::<u8>(), 1..64),

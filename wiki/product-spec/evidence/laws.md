@@ -1,28 +1,29 @@
 # Law mutation evidence
 
-Task 8-fix3 re-ran every mutation from `rev-8c-result.md` against the recursive
-project generator. Each mutation was applied locally, checked by the named law,
-and reverted before the next row. `PROPTEST_RNG_SEED` values identify the
+Task 8-fix4 re-ran the full mutation table against the recursive project
+generator, including the rebase-order and image-decoding gaps identified in
+the fix-round brief. Each mutation was applied locally, checked by the named
+law, and reverted before the next row. `PROPTEST_RNG_SEED` values identify the
 reproduction run; deterministic cases do not need a seed.
 
 The shared generator produces 1–5 scenes, 1–4 shots per scene, 1–3 takes per
 shot, 1–3 panels per take, and 0–4 layers selected from image, text, solid, and
 box kinds. It adds stickies pinned at every supported level plus replies, 0–3
 acyclic cuts whose clips use shot and earlier-cut sources, unknown fields, and
-random ids. Operations select generated ids, with a 1-in-17 missing-id case.
-Core and store property laws consume this same generator. Every property now
-runs exactly 18 generated cases. The previous `with_cases(4)` runs visibly ran
-six store cases because Proptest's source-parallel failure persistence replayed
-the two hashes in `laws.proptest-regressions` before the four newly generated
-cases. The law configs now set `failure_persistence: None`, so the configured
-case count is the real case count.
+random ids. Store laws consume the complete topology. Operation laws project
+the generated document to the first scene/shot/take/panel and retain root and
+reply stickies before generating setup plus every operation kind, including
+nested batches. The drawable law similarly retains the first panel context,
+ensures a second panel, and injects image layers with no source, a missing
+source, random bytes named `.png`, and a truncated real PNG. These projections
+remove irrelevant render and inverse work without narrowing the behavior under
+test.
 
-With no other Cargo or Rust build running, the 18-case debug law command took
-54.17 s wall time: core 35.05 s and store 15.96 s (51.01 s test time). Nineteen
-cases took 62.60 s wall time: core 43.67 s and store 17.00 s (60.67 s test
-time). Eighteen is therefore the largest measured count below the 60 s debug
-test-time ceiling on this machine; the requested 24–32 target is not feasible
-with the current inverse generator.
+Every property runs exactly 18 generated cases with failure persistence
+disabled, so the configured count is the actual count. With no other Cargo or
+Rust build running, `cargo test --workspace --all-features law_` took 38.93 s
+wall time: core 5.21 s and store 19.62 s (24.83 s test time). This is below the
+60 s debug test-time ceiling.
 
 | # | Law / test | Mutation | Failing case | Result |
 | --- | --- | --- | --- | --- |
@@ -46,9 +47,12 @@ with the current inverse generator.
 | 18 | No lost work — `law_no_lost_work_external_edit_has_real_footprints` | Skip hand-edit records while collecting intervening footprints. | Deterministic overlapping stale scene edit landed over the hand edit. | killed |
 | 19 | No lost work — store law suite | Treat an unknown base as an empty intervening history. | The following history-reach check still returns a conflict because an empty record list cannot end at the on-disk version. The complete store law binary passed 13 tests with 1 helper ignored. | equivalent |
 | 20 | No lost work — single- and multi-step undo overlap laws | Let an undo cancellation match any earlier non-undo record by replacing the target-version check with `(true || ...)`. | Seed `817`; `alice_title = "C8e165U2x59"`, `bob_title = "pMMD"`, `carol_title = "NfjPOZ7"`. Alice's undo landed and erased Carol's title after Bob undid his disjoint shot edit. | killed |
+| 21 | No lost work — `law_no_lost_work` | Always exempt `scene/order` and `ids/scene` footprints during stale rebase. | Seed `841`; Alice's stale indexed `AddScene` landed over Bob's indexed scene insertion. The same law also generates concurrent `MoveScene`, `MoveShot`, and indexed `AddShot` cases. | killed |
+| 22 | Drawable — `law_drawable` | Panic when an image layer has no `src`. | Seed `842`; the generated no-source image panicked instead of returning `Ok` with a warning. | killed |
+| 23 | Drawable — `law_drawable` | Panic when an image file cannot be decoded. | Seed `843`; random bytes named `.png` panicked instead of returning `Ok` with a warning. The law also supplies a truncated real PNG. | killed |
 
-All 19 non-equivalent mutations are direct law failures at the 18-case
-configuration. Row 19 remains equivalent for the same reason recorded by the
-reviewer; adding an assertion for a particular conflict wording would exceed
-the spec without changing behavior. The mutation run left no production
-changes behind.
+All 22 non-equivalent mutations are direct law failures at the 18-case
+configuration. Row 19 remains equivalent because the following history-reach
+check independently rejects the unknown base; asserting a particular conflict
+wording would exceed the spec without changing behavior. The mutation run left
+no production changes behind.

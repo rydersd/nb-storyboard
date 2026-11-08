@@ -351,6 +351,85 @@ proptest! {
             matches!(stale_order, Err(CommitError::Conflict { .. })),
             "Alice's stale scene-order edit landed over Bob's order intent: {stale_order:?}"
         );
+
+        let mut shot_base = open(directory.path()).expect("shot-order base").version;
+        let shot_scene = open(directory.path())
+            .expect("shot-order project")
+            .project
+            .scenes
+            .into_iter()
+            .find(|scene| !scene.shots.is_empty())
+            .expect("generated scene with shots");
+        if shot_scene.shots.len() == 1 {
+            shot_base = commit(
+                directory.path(),
+                &shot_base,
+                vec![Op::AddShot {
+                    scene: shot_scene.id.clone(),
+                    id: Some(format!("shot-{:016x}-order-seed", generated.token)),
+                    title: "Order seed".into(),
+                    index: None,
+                }],
+                Author::Human,
+                None,
+            )
+            .expect("seed a second shot")
+            .version;
+        }
+        let shot_scene = open(directory.path())
+            .expect("seeded shot-order project")
+            .project
+            .scenes
+            .into_iter()
+            .find(|scene| scene.id == shot_scene.id)
+            .expect("shot-order scene");
+        let first_shot = shot_scene.shots[0].id.clone();
+        let last_shot = shot_scene.shots.last().expect("last shot").id.clone();
+        let bob_shot_order = if bob_adds {
+            Op::AddShot {
+                scene: shot_scene.id.clone(),
+                id: Some(format!("shot-{:016x}-bob-order", generated.token)),
+                title: "Bob order".into(),
+                index: Some(0),
+            }
+        } else {
+            Op::MoveShot {
+                shot: last_shot,
+                index: 0,
+            }
+        };
+        let alice_shot_order = if alice_adds {
+            Op::AddShot {
+                scene: shot_scene.id,
+                id: Some(format!("shot-{:016x}-alice-order", generated.token)),
+                title: "Alice order".into(),
+                index: Some(0),
+            }
+        } else {
+            Op::MoveShot {
+                shot: first_shot,
+                index: 0,
+            }
+        };
+        commit(
+            directory.path(),
+            &shot_base,
+            vec![bob_shot_order],
+            agent("bob"),
+            None,
+        )
+        .expect("Bob shot-order edit");
+        let stale_shot_order = commit(
+            directory.path(),
+            &shot_base,
+            vec![alice_shot_order],
+            agent("alice"),
+            None,
+        );
+        prop_assert!(
+            matches!(stale_shot_order, Err(CommitError::Conflict { .. })),
+            "Alice's stale shot-order edit landed over Bob's order intent: {stale_shot_order:?}"
+        );
     }
 
     #[test]

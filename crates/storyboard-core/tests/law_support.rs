@@ -105,6 +105,53 @@ pub fn project_strategy() -> BoxedStrategy<GeneratedProject> {
         .boxed()
 }
 
+pub fn drawable_project_strategy() -> BoxedStrategy<GeneratedProject> {
+    project_strategy()
+        .prop_map(|mut generated| {
+            retain_first_panel_context(&mut generated.project);
+            generated.project.cuts.clear();
+            generated.project.active_cut = None;
+            generated.project.stickies.clear();
+            generated.project.layout.positions.clear();
+            let issues = validate(&generated.project);
+            assert!(
+                issues.is_empty(),
+                "compact drawable project is invalid: {issues:?}"
+            );
+            generated
+        })
+        .boxed()
+}
+
+pub fn operation_project_strategy() -> BoxedStrategy<GeneratedProject> {
+    project_strategy()
+        .prop_map(|mut generated| {
+            retain_first_panel_context(&mut generated.project);
+            generated.project.cuts.clear();
+            generated.project.active_cut = None;
+            generated.project.stickies.truncate(2);
+            generated.project.layout.positions.clear();
+            let issues = validate(&generated.project);
+            assert!(
+                issues.is_empty(),
+                "compact operation project is invalid: {issues:?}"
+            );
+            generated
+        })
+        .boxed()
+}
+
+fn retain_first_panel_context(project: &mut Project) {
+    let mut scene = project.scenes.remove(0);
+    let mut shot = scene.shots.remove(0);
+    let mut take = shot.takes.remove(0);
+    take.panels.truncate(1);
+    shot.selected_take = take.id.clone();
+    shot.takes = vec![take];
+    scene.shots = vec![shot];
+    project.scenes = vec![scene];
+}
+
 fn random_id(kind: &str, token: u64, path: &str) -> String {
     format!("{kind}-{token:016x}-{path}")
 }
