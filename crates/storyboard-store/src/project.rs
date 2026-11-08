@@ -44,6 +44,8 @@ pub enum StoreError {
 pub enum CommitError {
     #[error("empty commit")]
     EmptyCommit,
+    #[error("dishonest sticky authorship: {message}")]
+    Authorship { message: String },
     #[error("commit conflict: {reason}")]
     Conflict {
         current_version: String,
@@ -118,6 +120,19 @@ pub fn commit(
 ) -> Result<CommitRecord, CommitError> {
     if ops.is_empty() {
         return Err(CommitError::EmptyCommit);
+    }
+    for op in &ops {
+        op.check_public()?;
+    }
+    if matches!(author, Author::Agent { .. })
+        && ops
+            .iter()
+            .flat_map(Op::sticky_authors)
+            .any(|sticky_author| sticky_author != &author)
+    {
+        return Err(CommitError::Authorship {
+            message: "an agent may only land stickies under its own author".into(),
+        });
     }
     let _lock = ProjectLock::acquire(dir).map_err(StoreError::from)?;
     repair_log_tail_for_dir(dir).map_err(CommitError::Store)?;
