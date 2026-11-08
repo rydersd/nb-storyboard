@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use storyboard_core::Project;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::project::{StoreError, ensure_real_directory, read_project_unvalidated, reject_symlink};
+use crate::project::{
+    StoreError, ensure_owned_directory, ensure_real_directory, read_project_unvalidated,
+    reject_symlink,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceDimensions {
@@ -40,7 +43,7 @@ pub fn scan_sources(dir: &Path) -> Result<Vec<SourceEntry>, StoreError> {
     scan_dir(dir, &sources, &project, &mut entries)?;
     entries.sort_by(|left, right| left.path.cmp(&right.path));
     let cache = dir.join(".cache");
-    ensure_real_directory(&cache)?;
+    ensure_owned_directory(&cache)?;
     let path = cache.join("sources.json");
     reject_symlink(&path)?;
     let mut file = OpenOptions::new()
