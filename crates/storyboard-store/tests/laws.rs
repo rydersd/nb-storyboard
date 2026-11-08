@@ -88,12 +88,12 @@ fn sticky(id: &str, author: Author) -> Op {
     }
 }
 
-fn assert_undo_overlap_is_preserved(
+fn assert_undo_with_cancelled_intervening_commit_preserves_later_work(
     base_project: &storyboard_core::Project,
     steps: usize,
-    overlap_first: bool,
     alice_title: &str,
     bob_title: &str,
+    carol_title: &str,
 ) {
     let directory = generated_project(base_project);
     let initial = open(directory.path()).expect("initial open").version;
@@ -101,6 +101,7 @@ fn assert_undo_overlap_is_preserved(
     let shot = choose_existing(&all_shot_ids(base_project), 0);
     let alice = agent("alice");
     let bob = agent("bob");
+    let carol = agent("carol");
     let first = commit(
         directory.path(),
         &initial,
@@ -113,7 +114,7 @@ fn assert_undo_overlap_is_preserved(
         commit(
             directory.path(),
             &first.version,
-            vec![update_shot(&shot, &format!("alice-second-{alice_title}"))],
+            vec![update_scene(&scene, &format!("alice-second-{alice_title}"))],
             alice.clone(),
             None,
         )
@@ -121,47 +122,39 @@ fn assert_undo_overlap_is_preserved(
     } else {
         first
     };
-    let overlap_scene = steps == 1 || overlap_first;
     let bob_value = format!("bob-{bob_title}");
-    let bob_op = if overlap_scene {
-        update_scene(&scene, &bob_value)
-    } else {
-        update_shot(&shot, &bob_value)
-    };
     let bob_commit = commit(
         directory.path(),
         &before_bob.version,
-        vec![bob_op],
-        bob,
+        vec![update_shot(&shot, &bob_value)],
+        bob.clone(),
         None,
     )
-    .expect("bob overlapping edit");
+    .expect("bob shot edit");
+    let carol_value = format!("carol-{carol_title}");
+    let carol_commit = commit(
+        directory.path(),
+        &bob_commit.version,
+        vec![update_scene(&scene, &carol_value)],
+        carol,
+        None,
+    )
+    .expect("carol scene edit");
+    let bob_undo = undo(directory.path(), &carol_commit.version, bob, 1).expect("bob undo");
 
-    let undo_result = undo(directory.path(), &bob_commit.version, alice, steps);
+    let undo_result = undo(directory.path(), &bob_undo.version, alice, steps);
     let loaded = open(directory.path()).expect("open after undo attempt");
-    let overlapped_value = if overlap_scene {
-        loaded
-            .project
-            .scenes
-            .iter()
-            .find(|item| item.id == scene)
-            .expect("overlapped scene")
-            .title
-            .as_str()
-    } else {
-        loaded
-            .project
-            .scenes
-            .iter()
-            .flat_map(|item| &item.shots)
-            .find(|item| item.id == shot)
-            .expect("overlapped shot")
-            .title
-            .as_str()
-    };
+    let scene_title = loaded
+        .project
+        .scenes
+        .iter()
+        .find(|item| item.id == scene)
+        .expect("carol's scene")
+        .title
+        .as_str();
     assert!(
-        matches!(undo_result, Err(CommitError::Conflict { .. })) || overlapped_value == bob_value,
-        "undo overwrote Bob's later change: {undo_result:?}"
+        matches!(undo_result, Err(CommitError::Conflict { .. })) || scene_title == carol_value,
+        "Alice's undo erased Carol's later scene edit after Bob undid his shot edit: {undo_result:?}"
     );
 }
 
@@ -173,8 +166,15 @@ proptest! {
         generated in project_strategy(),
         alice_title in "[A-Za-z0-9]{1,12}",
         bob_title in "[A-Za-z0-9]{1,12}",
+        carol_title in "[A-Za-z0-9]{1,12}",
     ) {
-        assert_undo_overlap_is_preserved(&generated.project, 1, true, &alice_title, &bob_title);
+        assert_undo_with_cancelled_intervening_commit_preserves_later_work(
+            &generated.project,
+            1,
+            &alice_title,
+            &bob_title,
+            &carol_title,
+        );
     }
 
     #[test]
@@ -182,9 +182,15 @@ proptest! {
         generated in project_strategy(),
         alice_title in "[A-Za-z0-9]{1,12}",
         bob_title in "[A-Za-z0-9]{1,12}",
-        overlap_first in any::<bool>(),
+        carol_title in "[A-Za-z0-9]{1,12}",
     ) {
-        assert_undo_overlap_is_preserved(&generated.project, 2, overlap_first, &alice_title, &bob_title);
+        assert_undo_with_cancelled_intervening_commit_preserves_later_work(
+            &generated.project,
+            2,
+            &alice_title,
+            &bob_title,
+            &carol_title,
+        );
     }
 
     #[test]
