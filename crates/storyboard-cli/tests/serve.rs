@@ -359,6 +359,23 @@ fn serve_board_render_changes_when_earlier_shot_duration_changes() {
 }
 
 #[test]
+fn serve_panel_urls_are_not_browser_immutable() {
+    let served = serve();
+    let (status, headers, _) = request(
+        served.port,
+        "GET",
+        "/api/panel.png?project=night&shot=shot-1&width=240",
+        &[],
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(
+        headers.to_ascii_lowercase().contains("cache-control: no-store"),
+        "the same URL can render new content after a commit: {headers}"
+    );
+}
+
+#[test]
 fn serve_pushes_an_agent_cli_write_to_the_page_within_two_seconds() {
     let served = serve();
     let mut stream = TcpStream::connect(("127.0.0.1", served.port)).expect("connect");
