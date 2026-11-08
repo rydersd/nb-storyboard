@@ -117,6 +117,18 @@ fn schema_for_args<T: JsonSchema>(name: &str, write: bool) -> Value {
         properties.insert("project".into(), project);
     }
     properties.remove("author");
+    if name == "panel_image" {
+        properties.insert(
+            "at".into(),
+            json!({
+                "description": "Sequence position, optionally followed by /PANEL.",
+                "oneOf": [
+                    {"type": "string"},
+                    {"type": "integer", "minimum": 1}
+                ]
+            }),
+        );
+    }
 
     let cli_name = name.replace('_', "-");
     let cli = Cli::command();
@@ -660,7 +672,7 @@ fn render_panel(
             shot: opt(input, "shot"),
             take: opt(input, "take"),
             panel: opt(input, "panel"),
-            at: opt(input, "at"),
+            at: panel_at(input)?,
             width: number(input, "width", 960)?,
             mode: opt(input, "mode").unwrap_or_else(|| "stage".into()),
             out: opt(input, "out").map(PathBuf::from),
@@ -763,6 +775,18 @@ fn opt(input: &Map<String, Value>, name: &str) -> Option<String> {
 }
 fn opt_ref<'a>(input: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
     input.get(name).and_then(Value::as_str)
+}
+fn panel_at(input: &Map<String, Value>) -> Result<Option<String>, ApiError> {
+    input
+        .get("at")
+        .map(|value| match value {
+            Value::String(value) => Ok(value.clone()),
+            Value::Number(value) if value.as_u64().is_some() => Ok(value.to_string()),
+            _ => Err(ops_api::validation(
+                "at must be a string such as \"1\" or \"2/1\", or an integer such as 1",
+            )),
+        })
+        .transpose()
 }
 fn path(input: &Map<String, Value>, name: &str) -> Result<PathBuf, ApiError> {
     Ok(PathBuf::from(required(input, name)?))
