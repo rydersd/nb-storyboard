@@ -1,71 +1,82 @@
 # nb-storyboard
 
-nb-storyboard is a local Rust tool for creating and editing versioned storyboard projects. Its CLI emits JSON, so people, Claude Code, and Codex can use the same project operations.
+## Download and run
 
-The node graph UI and server are planned; they are not built yet. Today you work through the CLI, MCP and rendered frames.
+Download the archive for your Mac from the project's GitHub Release: `storyboard-aarch64-apple-darwin.tar.gz` for Apple Silicon or `storyboard-x86_64-apple-darwin.tar.gz` for Intel. Verify its entry in `SHA256SUMS`, unpack it, and run the included `storyboard` binary; it does not require Rust or other developer tools.
 
-## Project layout
+The release binaries are unsigned. On first run, remove the quarantine attribute with `xattr -d com.apple.quarantine storyboard`, or Control-click the binary in Finder and choose **Open**.
 
-A project is a folder. `storyboard new` creates this layout:
+## Concept map
 
+```text
+Project
+|- Scenes: ordered named groups of shots
+|  `- Shots: graph nodes with story text, duration, and takes
+|     `- Takes: alternate versions, each with an ordered strip of panels
+|        `- Panels: storyboard images made of layers and strokes
+|           `- Layers: image, text, solid, or box
+|- Cuts: named alternative orderings; clips choose a shot/take and trim
+|- Stickies: notes on the graph or pinned to an object
+`- Sources: files gathered under sources/ and referenced by shots or takes
 ```
-my-project/
-  .lock         persistent advisory lock file
-  project.json  storyboard document
-  assets/       images and other project media
-  history/      prior project revisions and commit log
-  .cache/       generated snapshots, thumbnails, index, and resized images
+
+A shot remains one node even when several cuts use it. A panel is an image; a frame is only a unit of time.
+
+## CLI walkthrough
+
+Set `STORYBOARD` to the unpacked binary and run this from any writable folder. The commands make a four-shot project, render a panel and the story contact sheet, add a sticky, and undo that sticky. This is an executable example: the test suite runs every block marked `runnable`.
+
+```sh runnable
+WORKSPACE="${WORKSPACE:-$(mktemp -d)}"
+PROJECT="$WORKSPACE/night-station"
+version() { sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$1"; }
+
+"$STORYBOARD" new "$PROJECT" --title "Night Station" > "$WORKSPACE/new.json"
+VERSION="$(version "$WORKSPACE/new.json")"
+"$STORYBOARD" add-scene "$PROJECT" --base-version "$VERSION" --author human --title "Platform" > "$WORKSPACE/scene.json"
+VERSION="$(version "$WORKSPACE/scene.json")"
+
+"$STORYBOARD" add-shot "$PROJECT" --base-version "$VERSION" --author human --scene scene-1 --title "Arrival" > "$WORKSPACE/shot-1.json"
+VERSION="$(version "$WORKSPACE/shot-1.json")"
+"$STORYBOARD" add-shot "$PROJECT" --base-version "$VERSION" --author human --scene scene-1 --title "Question" > "$WORKSPACE/shot-2.json"
+VERSION="$(version "$WORKSPACE/shot-2.json")"
+"$STORYBOARD" add-shot "$PROJECT" --base-version "$VERSION" --author human --scene scene-1 --title "Decision" > "$WORKSPACE/shot-3.json"
+VERSION="$(version "$WORKSPACE/shot-3.json")"
+"$STORYBOARD" add-shot "$PROJECT" --base-version "$VERSION" --author human --scene scene-1 --title "Departure" > "$WORKSPACE/shot-4.json"
+VERSION="$(version "$WORKSPACE/shot-4.json")"
+
+"$STORYBOARD" add-text "$PROJECT" --base-version "$VERSION" --author human --at 1 --text "A train enters the empty station." > "$WORKSPACE/text.json"
+VERSION="$(version "$WORKSPACE/text.json")"
+"$STORYBOARD" panel-image "$PROJECT" --at 1 --mode board --out "$PROJECT/.cache/panel.png"
+"$STORYBOARD" cut-sheet "$PROJECT" --out "$PROJECT/.cache/cut-sheet.png"
+
+"$STORYBOARD" note "$PROJECT" --base-version "$VERSION" --author human --kind todo --pin shot:shot-1 --text "Check the platform sign." > "$WORKSPACE/sticky.json"
+VERSION="$(version "$WORKSPACE/sticky.json")"
+"$STORYBOARD" undo "$PROJECT" --base-version "$VERSION" --author human
+"$STORYBOARD" show "$PROJECT" --pretty
 ```
 
-`project.json` contains project settings, scenes, takes, cuts, stickies, and layout. Operations update it transactionally and record history.
+The render commands write `panel.png` and `cut-sheet.png` under the project's disposable `.cache/` directory. `show --pretty` prints the resulting sequence rather than requiring a JSON editor.
 
-### Take text
+## Connect an agent over MCP
 
-| TextFields field | Meaning |
-| --- | --- |
-| `voice` | Spoken line |
-| `action` | What is seen |
-| `production` | Production notes |
-| `target` | Intended outcome |
-| `continuity` | Continuity notes |
-| `speaker` | Speaker |
-| `persona` | On-screen persona |
-| `status` | Review or production status |
+The server uses standard input and output. It is not registered automatically; choose a workspace whose children are storyboard projects.
 
-## CLI
-
-From this repository, create and inspect a project:
+For Claude Code, register the downloaded binary when you decide that machine should use it:
 
 ```sh
-PROJECT="$(mktemp -d)/my-storyboard"
-cargo run -p storyboard-cli -- new "$PROJECT" --title "My storyboard"
-cargo run -p storyboard-cli -- describe-project "$PROJECT"
+claude mcp add storyboard -- storyboard mcp <workspace>
 ```
 
-Use `cargo run -p storyboard-cli -- --help` to see the JSON CLI operations, including reads, changes, history, frame rendering, and sticky notes.
+For Codex, add the equivalent entry to its `config.toml`:
 
-History and conflict responses use compact operation summaries by default. To inspect complete commit records, including inverse operations, use `storyboard history <project-dir> --full` on the CLI or pass `{"full": true}` to the MCP `history` tool. Conflict responses remain compact; fetch full records with `history` when needed.
-
-## Claude Code and Codex
-
-The MCP server uses stdio and is configured per invocation, without permanent machine registration. With the project above and a debug binary built by the CLI command, use these commands:
-
-```sh
-BIN="$(pwd)/target/debug/storyboard"
-WORKSPACE="$(dirname "$PROJECT")"
-MCP_CONFIG_DIR="$(mktemp -d)"
-printf '{"mcpServers":{"storyboard":{"command":"%s","args":["mcp","%s"]}}}\n' "$BIN" "$WORKSPACE" > "$MCP_CONFIG_DIR/claude-mcp.json"
-claude -p --mcp-config "$MCP_CONFIG_DIR/claude-mcp.json" --strict-mcp-config --allowedTools mcp__storyboard__describe_project -- 'Describe the my-storyboard project.'
-codex exec -c "mcp_servers.storyboard.command=\"$BIN\"" -c "mcp_servers.storyboard.args=[\"mcp\",\"$WORKSPACE\"]" 'Describe the my-storyboard project using the storyboard MCP server.' < /dev/null
+```toml
+[mcp_servers.storyboard]
+command = "/absolute/path/to/storyboard"
+args = ["mcp", "/absolute/path/to/workspace"]
 ```
 
-Permanent `claude mcp add` registration is optional.
-
-## Test
-
-```sh
-cargo test --workspace --all-features
-```
+Both clients can read with `show`, `notes`, `history`, and `schema`; writes use the `base_version` returned by the previous read or write. Stickies are the shared note channel. The walkthrough's MCP evidence exercises the server directly over stdio, but no real Claude Code or Codex registration has run.
 
 ## License
 

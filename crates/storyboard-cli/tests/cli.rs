@@ -115,7 +115,10 @@ fn runnable_shell_blocks(readme: &str) -> Vec<String> {
         }
     }
 
-    assert!(current.is_none(), "README has an unclosed runnable shell block");
+    assert!(
+        current.is_none(),
+        "README has an unclosed runnable shell block"
+    );
     blocks
 }
 
@@ -143,9 +146,24 @@ fn cli_readme_commands_are_real() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(workspace.path().join("night-station/project.json").is_file());
-    assert!(workspace.path().join("night-station/panel.png").is_file());
-    assert!(workspace.path().join("night-station/cut-sheet.png").is_file());
+    assert!(
+        workspace
+            .path()
+            .join("night-station/project.json")
+            .is_file()
+    );
+    assert!(
+        workspace
+            .path()
+            .join("night-station/.cache/panel.png")
+            .is_file()
+    );
+    assert!(
+        workspace
+            .path()
+            .join("night-station/.cache/cut-sheet.png")
+            .is_file()
+    );
 }
 
 #[test]
