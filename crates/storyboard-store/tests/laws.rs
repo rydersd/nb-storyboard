@@ -4,6 +4,7 @@ use std::path::Path;
 
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
+use storyboard_core::ops::{RestoreAction, RestoreTarget};
 use storyboard_core::{AgentAuthor, Author, Format, Op, Pin};
 use storyboard_store::{
     CommitError, cache_put, commit, create, history, import_source, open, prune_cache, version_of,
@@ -165,6 +166,24 @@ proptest! {
             committer.clone(),
             None,
         ).expect("agent authors its own sticky");
+        let internal_authorship_change = commit(
+            directory.path(),
+            &honest.version,
+            vec![Op::RestoreChanges {
+                changes: vec![storyboard_core::RestoreChange {
+                    action: RestoreAction::SetField {
+                        target: RestoreTarget::Sticky {
+                            sticky: "sticky-agent".into(),
+                        },
+                        field: "author".into(),
+                        value: Some(json!("human")),
+                    },
+                }],
+            }],
+            committer.clone(),
+            None,
+        );
+        prop_assert!(internal_authorship_change.is_err(), "public commit accepted an internal author rewrite");
         let change_author = commit(
             directory.path(),
             &honest.version,
