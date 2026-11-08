@@ -18,9 +18,10 @@ fn fixture() -> Project {
     serde_json::from_str(SMALL).expect("small fixture")
 }
 
-/// Builds a valid, structurally rich project while allowing proptest to vary content and order.
-/// The fixed ids keep failing cases readable; the generated values still reach every object level.
-fn generated_project(salt: &str, reverse: bool) -> Project {
+/// Builds a valid, structurally rich project while allowing proptest to vary topology, content,
+/// and order. The fixed base ids keep failing cases readable while generated branches exercise
+/// every object level.
+fn generated_project(salt: &str, reverse: bool, shape: u8) -> Project {
     let mut document: Value = serde_json::from_str(SMALL).expect("small fixture json");
     let future = json!({"salt": salt, "values": [1, 2, 3]});
     let add_extra = |value: &mut Value, level: &str| {
@@ -87,6 +88,43 @@ fn generated_project(salt: &str, reverse: bool) -> Project {
             }],
             "future_scene": future
         }));
+
+    for branch in 0..usize::from(shape % 3) {
+        document["scenes"]
+            .as_array_mut()
+            .expect("scenes")
+            .push(json!({
+                "id": format!("scene-generated-{branch}"),
+                "title": format!("Generated branch {branch} {salt}"),
+                "shots": [{
+                    "id": format!("shot-generated-{branch}"),
+                    "title": format!("Generated shot {branch}"),
+                    "duration": branch as f64 + 1.0,
+                    "selected_take": format!("take-generated-{branch}"),
+                    "takes": [{
+                        "id": format!("take-generated-{branch}"),
+                        "name": format!("Generated take {branch}"),
+                        "panels": [{
+                            "id": format!("panel-generated-{branch}"),
+                            "time": 0.0,
+                            "layers": [{
+                                "id": format!("layer-generated-{branch}"),
+                                "type": "box",
+                                "x": branch as f64,
+                                "y": branch as f64,
+                                "width": 16.0,
+                                "height": 9.0,
+                                "future_layer": future
+                            }],
+                            "future_panel": future
+                        }],
+                        "future_take": future
+                    }],
+                    "future_shot": future
+                }],
+                "future_scene": future
+            }));
+    }
 
     let panel = &mut document["scenes"][0]["shots"][0]["takes"][0]["panels"][0];
     panel["layers"] = json!([
@@ -306,8 +344,9 @@ fn generated_op_case(
     salt: &str,
     agent_authored: bool,
     reverse: bool,
+    shape: u8,
 ) -> (&'static str, Project, Op) {
-    let mut project = generated_project(salt, reverse);
+    let mut project = generated_project(salt, reverse, shape);
     let changed = format!("generated-{salt}");
     let case = match kind {
         0 => (
@@ -745,11 +784,12 @@ proptest! {
         salt in "[A-Za-z0-9]{1,12}",
         agent_authored in any::<bool>(),
         reverse in any::<bool>(),
+        shape in any::<u8>(),
         selectors in prop::collection::vec(any::<u8>(), 1..9),
         depth in 1usize..4,
     ) {
         for kind in 0..OP_COUNT {
-            let (name, mut project, op) = generated_op_case(kind, &salt, agent_authored, reverse);
+            let (name, mut project, op) = generated_op_case(kind, &salt, agent_authored, reverse, shape);
             let original = project.clone();
             let applied = apply(&mut project, &op)
                 .unwrap_or_else(|error| panic!("generated {name} failed: {error:?}"));
@@ -760,7 +800,7 @@ proptest! {
             prop_assert_eq!(&project, &original, "{}", name);
         }
 
-        let mut project = generated_project(&salt, reverse);
+        let mut project = generated_project(&salt, reverse, shape);
         let original = project.clone();
         let mut inverse_groups = Vec::new();
         for (index, selector) in selectors.iter().copied().enumerate() {
@@ -787,17 +827,18 @@ proptest! {
         salt in "[A-Za-z0-9]{1,12}",
         agent_authored in any::<bool>(),
         reverse in any::<bool>(),
+        shape in any::<u8>(),
         selectors in prop::collection::vec(any::<u8>(), 1..9),
         depth in 1usize..4,
     ) {
         for kind in 0..OP_COUNT {
-            let (name, mut project, op) = generated_op_case(kind, &salt, agent_authored, reverse);
+            let (name, mut project, op) = generated_op_case(kind, &salt, agent_authored, reverse, shape);
             apply(&mut project, &op)
                 .unwrap_or_else(|error| panic!("generated {name} failed: {error:?}"));
             prop_assert!(validate(&project).is_empty(), "{} left an invalid project", name);
         }
 
-        let mut project = generated_project(&salt, reverse);
+        let mut project = generated_project(&salt, reverse, shape);
         let round_trip: Project = serde_json::from_value(
             serde_json::to_value(&project).expect("serialize generated project")
         ).expect("deserialize generated project");
@@ -817,8 +858,9 @@ proptest! {
         title in "[A-Za-z0-9 ]{1,20}",
         color in prop::sample::select(vec!["#000000", "#123456", "white", "red"]),
         reverse in any::<bool>(),
+        shape in any::<u8>(),
     ) {
-        let mut project = generated_project(&title.replace(' ', "x"), reverse);
+        let mut project = generated_project(&title.replace(' ', "x"), reverse, shape);
         apply(&mut project, &Op::UpdatePanel {
             shot: "shot-1".into(),
             take: "take-1".into(),
@@ -860,16 +902,16 @@ proptest! {
             scene: "scene-2".into(),
             patch: patch([("title", json!(right))]),
         };
-        let mut probe = generated_project(&left.replace(' ', "x"), false);
+        let mut probe = generated_project(&left.replace(' ', "x"), false, 0);
         let left_footprints = apply(&mut probe, &first).expect("left edit").footprints;
-        let mut probe = generated_project(&left.replace(' ', "x"), false);
+        let mut probe = generated_project(&left.replace(' ', "x"), false, 0);
         let right_footprints = apply(&mut probe, &second).expect("right edit").footprints;
         prop_assert!(disjoint(&left_footprints, &right_footprints));
 
-        let mut left_then_right = generated_project(&left.replace(' ', "x"), false);
+        let mut left_then_right = generated_project(&left.replace(' ', "x"), false, 0);
         apply(&mut left_then_right, &first).expect("first edit");
         apply(&mut left_then_right, &second).expect("second edit");
-        let mut right_then_left = generated_project(&left.replace(' ', "x"), false);
+        let mut right_then_left = generated_project(&left.replace(' ', "x"), false, 0);
         apply(&mut right_then_left, &second).expect("second edit");
         apply(&mut right_then_left, &first).expect("first edit");
         prop_assert_eq!(left_then_right, right_then_left);
@@ -877,7 +919,7 @@ proptest! {
 
     #[test]
     fn law_determinism(title in "[A-Za-z0-9 ]{1,20}") {
-        let mut project = generated_project(&title.replace(' ', "x"), false);
+        let mut project = generated_project(&title.replace(' ', "x"), false, 0);
         apply(&mut project, &Op::UpdateShot {
             shot: "shot-1".into(),
             patch: patch([("title", json!(title))]),
@@ -934,7 +976,7 @@ fn law_determinism_cyclic_compile_terminates() {
 
 #[test]
 fn law_round_trip_keeps_sticky_unknown_fields() {
-    let mut project = generated_project("roundtrip", false);
+    let mut project = generated_project("roundtrip", false, 0);
     let unknown = json!({"nested": [1, 2, 3]});
     project.stickies[0]
         .extra
