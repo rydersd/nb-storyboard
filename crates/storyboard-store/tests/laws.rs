@@ -64,8 +64,152 @@ fn sticky(id: &str, author: Author) -> Op {
     }
 }
 
+fn assert_undo_overlap_is_preserved(
+    steps: usize,
+    overlap_first: bool,
+    alice_title: &str,
+    bob_title: &str,
+) {
+    let directory = project();
+    let initial = open(directory.path()).expect("initial open").version;
+    let seeded = commit(
+        directory.path(),
+        &initial,
+        vec![add_scene("scene-a", "A"), add_scene("scene-b", "B")],
+        Author::Human,
+        None,
+    )
+    .expect("seed scenes");
+    let alice = agent("alice");
+    let bob = agent("bob");
+    let first = commit(
+        directory.path(),
+        &seeded.version,
+        vec![update_scene(
+            "scene-a",
+            &format!("alice-{alice_title}"),
+        )],
+        alice.clone(),
+        None,
+    )
+    .expect("alice first edit");
+    let before_bob = if steps == 2 {
+        commit(
+            directory.path(),
+            &first.version,
+            vec![update_scene(
+                "scene-b",
+                &format!("alice-second-{alice_title}"),
+            )],
+            alice.clone(),
+            None,
+        )
+        .expect("alice second edit")
+    } else {
+        first
+    };
+    let overlap_scene = if steps == 1 || overlap_first {
+        "scene-a"
+    } else {
+        "scene-b"
+    };
+    let bob_value = format!("bob-{bob_title}");
+    let bob_commit = commit(
+        directory.path(),
+        &before_bob.version,
+        vec![update_scene(overlap_scene, &bob_value)],
+        bob,
+        None,
+    )
+    .expect("bob overlapping edit");
+
+    let undo_result = undo(directory.path(), &bob_commit.version, alice, steps);
+    let loaded = open(directory.path()).expect("open after undo attempt");
+    let overlapped = loaded
+        .project
+        .scenes
+        .iter()
+        .find(|scene| scene.id == overlap_scene)
+        .expect("overlapped scene");
+    assert!(
+        matches!(undo_result, Err(CommitError::Conflict { .. }))
+            || overlapped.title == bob_value,
+        "undo overwrote Bob's later change: {undo_result:?}"
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn law_no_lost_work_single_step_undo_preserves_intervening_overlap(
+        alice_title in "[A-Za-z0-9]{1,12}",
+        bob_title in "[A-Za-z0-9]{1,12}",
+    ) {
+        assert_undo_overlap_is_preserved(1, true, &alice_title, &bob_title);
+    }
+
+    #[test]
+    fn law_no_lost_work_multi_step_undo_preserves_intervening_overlap(
+        alice_title in "[A-Za-z0-9]{1,12}",
+        bob_title in "[A-Za-z0-9]{1,12}",
+        overlap_first in any::<bool>(),
+    ) {
+        assert_undo_overlap_is_preserved(2, overlap_first, &alice_title, &bob_title);
+    }
+
+    #[test]
+    fn law_no_lost_work_checks_every_intervening_commit(
+        stale_title in "[A-Za-z0-9]{1,12}",
+        landed_title in "[A-Za-z0-9]{1,12}",
+        intervening_count in 2usize..=4,
+        overlap_selector in any::<usize>(),
+    ) {
+        let directory = project();
+        let initial = open(directory.path()).expect("initial open").version;
+        let seeded = commit(
+            directory.path(),
+            &initial,
+            vec![add_scene("scene-a", "A"), add_scene("scene-b", "B")],
+            Author::Human,
+            None,
+        ).expect("seed scenes");
+        let stale_base = seeded.version.clone();
+        let overlap_at = overlap_selector % intervening_count;
+        let landed_value = format!("landed-{landed_title}");
+        let mut current = seeded.version;
+        for index in 0..intervening_count {
+            let (scene, title) = if index == overlap_at {
+                ("scene-a", landed_value.clone())
+            } else {
+                ("scene-b", format!("unrelated-{index}-{landed_title}"))
+            };
+            current = commit(
+                directory.path(),
+                &current,
+                vec![update_scene(scene, &title)],
+                Author::Human,
+                None,
+            ).expect("intervening commit").version;
+        }
+
+        let stale = commit(
+            directory.path(),
+            &stale_base,
+            vec![update_scene("scene-a", &format!("stale-{stale_title}"))],
+            Author::Human,
+            None,
+        );
+        let loaded = open(directory.path()).expect("open after stale attempt");
+        let scene_a = loaded.project.scenes.iter()
+            .find(|scene| scene.id == "scene-a")
+            .expect("scene a");
+        prop_assert!(
+            matches!(stale, Err(CommitError::Conflict { .. })),
+            "stale write did not conflict: {stale:?}"
+        );
+        prop_assert_eq!(&scene_a.title, &landed_value);
+    }
 
     #[test]
     fn law_no_lost_work(first in "[A-Za-z0-9]{1,12}", second in "[A-Za-z0-9]{1,12}", overlaps in any::<bool>()) {
