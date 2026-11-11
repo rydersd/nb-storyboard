@@ -266,6 +266,41 @@ fn redo_reapplies_the_latest_undone_occurrence_and_records_its_target() {
 }
 
 #[test]
+fn stale_redo_does_not_switch_to_a_different_undone_commit() {
+    let directory = project();
+    let initial = open(directory.path()).expect("open").version;
+    let scene_a = commit_one(directory.path(), &initial, add_scene("scene-a"), Author::Human);
+    let scene_b = commit_one(
+        directory.path(),
+        &scene_a.version,
+        add_scene("scene-b"),
+        Author::Human,
+    );
+
+    let undo_b = undo(directory.path(), &scene_b.version, Author::Human, 1).expect("undo B");
+    let undo_a = undo(directory.path(), &undo_b.version, Author::Human, 1).expect("undo A");
+
+    let stale_redo = redo(directory.path(), &undo_b.version, Author::Human, 1);
+    match stale_redo {
+        Err(CommitError::Conflict {
+            current_version,
+            intervening,
+            ..
+        }) => {
+            assert_eq!(current_version, undo_a.version);
+            assert_eq!(
+                intervening.iter().map(|record| &record.version).collect::<Vec<_>>(),
+                vec![&undo_a.version],
+                "the stale tab must be shown the history it missed"
+            );
+        }
+        other => panic!("stale redo must conflict instead of redoing scene A: {other:?}"),
+    }
+    let document = open(directory.path()).expect("open").project;
+    assert!(document.scenes.is_empty(), "stale redo must not redo scene A");
+}
+
+#[test]
 fn redo_is_per_author_and_a_new_commit_clears_only_that_authors_redo() {
     let directory = project();
     let seeded = seed_shot(directory.path());
