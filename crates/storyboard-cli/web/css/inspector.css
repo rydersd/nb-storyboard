@@ -34,6 +34,10 @@
 .preview .empty-msg { position: absolute; inset: 0; display: grid; place-content: center; gap: 8px; justify-items: center; color: var(--text-dim); }
 .preview-warn { margin: -4px 12px 8px; color: var(--text-faint); font-size: var(--fs-s); }
 .layer-box { position: absolute; border: 1.5px solid var(--select); pointer-events: none; box-shadow: 0 0 0 1px rgba(0,0,0,0.5); }
+.layer-editor { position: absolute; border: 2px solid var(--human); pointer-events: none; box-shadow: 0 0 0 1px rgba(0,0,0,0.5); }
+.layer-handle { position: absolute; width: 8px; height: 8px; border-radius: 50%; background: var(--human); border: 1px solid var(--canvas); pointer-events: auto; }
+.layer-handle.nw { left: -5px; top: -5px; cursor: nwse-resize; } .layer-handle.ne { right: -5px; top: -5px; cursor: nesw-resize; }
+.layer-handle.sw { left: -5px; bottom: -5px; cursor: nesw-resize; } .layer-handle.se { right: -5px; bottom: -5px; cursor: nwse-resize; }
 
 .section { padding: 10px 12px; border-top: 1px solid var(--border); }
 .insp-scroll > .section:first-child,
@@ -59,6 +63,7 @@
 .strip-add:hover { color: var(--select); border-color: var(--select); }
 .strip-add svg { width: 14px; height: 14px; }
 .panel-fields { display: grid; grid-template-columns: 80px 1fr; gap: 6px 8px; margin-top: 8px; align-items: center; }
+.panel-image-actions { grid-column: 1 / -1; }
 
 .takes { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
 .take-tab {
@@ -104,10 +109,15 @@ details.layers > summary .tw { transition: transform 120ms; display: inline-bloc
 details.layers[open] > summary .tw { transform: rotate(90deg); }
 .layer-row { display: flex; gap: 8px; align-items: center; padding: 3px 4px; border-radius: 3px; }
 .layer-row:hover { background: var(--surface-2); }
+.layer-row.selected { outline: 1px solid var(--human); }
 .layer-row .glyph { font-family: var(--mono); color: var(--text-faint); width: 16px; text-align: center; flex: none; }
 .layer-row .lbl { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .layer-row.hidden-layer .lbl { color: var(--text-faint); text-decoration: line-through; }
 .layer-row svg { width: 14px; height: 14px; color: var(--text-faint); flex: none; }
+.layer-add, .layer-text-edit { display: flex; gap: 6px; padding: 5px 4px; }
+.layer-controls { display: flex; gap: 4px; justify-content: flex-end; padding: 0 4px 4px; }
+.layer-add input, .layer-text-edit input { min-width: 0; flex: 1; }
+.layer-text-edit { padding-top: 0; }
 
 .insp-empty { padding: 24px 16px; color: var(--text-dim); }
 .summary { padding: 14px 12px; }

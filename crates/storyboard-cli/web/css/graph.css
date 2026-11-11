@@ -39,6 +39,10 @@
   font-size: var(--fs-s); font-family: var(--mono); padding: 0 6px; border-radius: 999px;
   background: var(--sticky); color: var(--sticky-text);
 }
+.scene-order-handle { margin-left: -7px; width: 18px; height: 18px; padding: 0; color: var(--text-faint); background: transparent; border: 0; cursor: ew-resize; }
+.scene-order-handle:hover { color: var(--text); }
+.reorder-before { box-shadow: -3px 0 0 var(--select) !important; } .reorder-after { box-shadow: 3px 0 0 var(--select) !important; }
+.strip-item.reorder-before .st-img { box-shadow: -3px 0 0 var(--select); } .strip-item.reorder-after .st-img { box-shadow: 3px 0 0 var(--select); }
 .frame-empty { position: absolute; left: 16px; color: var(--text-faint); pointer-events: none; }
 .frame.drop-target { box-shadow: 0 0 0 1px var(--border-strong); }
 .ghost-slot {
@@ -102,11 +106,12 @@
   background: var(--line); pointer-events: none;
 }
 .port.in { left: -3.5px; } .port.out { right: -3.5px; }
-.beads { position: absolute; left: 8px; top: -8px; display: flex; gap: 3px; pointer-events: none; z-index: 2; }
+.beads { position: absolute; left: 8px; top: -8px; display: flex; gap: 3px; z-index: 2; }
 .bead {
   min-width: 16px; height: 16px; padding: 0 3px; border-radius: 8px; background: var(--cut); color: #0d2224;
-  font: 600 10px/16px var(--mono); text-align: center;
+  font: 600 10px/16px var(--mono); text-align: center; cursor: grab; touch-action: none;
 }
+.bead.drop-target { outline: 2px solid var(--select); outline-offset: 2px; }
 .author-chip {
   position: absolute; right: 4px; top: -22px; padding: 1px 6px; border-radius: var(--r-node);
   background: var(--agent); color: #1b1024; font-size: var(--fs-s); font-weight: 600; pointer-events: none;

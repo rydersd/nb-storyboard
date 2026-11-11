@@ -34,13 +34,16 @@ function parseCombo(combo) {
 }
 
 /** How well an event matches a combo: -1 for no match, else the number of modifiers it named. */
-function comboScore(combo, event) {
+export function comboScore(combo, event) {
   const spec = parseCombo(combo);
   const mod = event.metaKey || event.ctrlKey;
   if (spec.mod !== null && spec.mod !== mod) return -1;
   if (spec.alt && !event.altKey) return -1;
   if (spec.shift && !event.shiftKey) return -1;
-  const matches = spec.mod ? event.key.toLowerCase() === spec.key.toLowerCase() : event.key === spec.key;
+  // macOS Option changes key to glyphs such as \u00a1, but physical panel digits retain Digit1..Digit9.
+  const matches = spec.alt && /^[1-9]$/.test(spec.key) && event.code
+    ? event.code === `Digit${spec.key}`
+    : spec.mod ? event.key.toLowerCase() === spec.key.toLowerCase() : event.key === spec.key;
   return matches ? spec.weight : -1;
 }
 

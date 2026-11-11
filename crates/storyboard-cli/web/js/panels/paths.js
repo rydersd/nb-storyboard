@@ -1,6 +1,6 @@
 // The path picker: view story order or a cut (UI only, UX 2.4), and choose which one plays.
 
-import { ApiFailure, commit, getProject } from '../core/api.js';
+import { ApiFailure, commit, getProject, refreshProject } from '../core/api.js';
 import { $, els, svg } from '../core/dom.js';
 import { openMenu } from '../core/popover.js';
 import { registerPanel } from '../core/registry.js';
@@ -27,17 +27,20 @@ export function openPathMenu() {
 
 /** Viewing a cut is UI state only: it never writes (UX 2.4). */
 export async function viewCut(cutId) {
+  const project = state.project;
+  const epoch = state.applyEpoch;
   setViewCut(cutId);
   saveView();
   refresh();
   try {
-    const result = await getProject(state.project, cutId);
-    if (state.viewCut !== cutId) return;
+    const result = await getProject(project, cutId);
+    if (state.project !== project || state.viewCut !== cutId) return;
+    if (state.applyEpoch !== epoch) { refreshProject(); return; }
     setSequence(result.sequence);
     if (result.version !== state.version) applyServer(result.document, result.version, { self: false });
     else emit('inspector');
   } catch (error) {
-    if (error instanceof ApiFailure) notify.error(error, 'Viewing the cut');
+    if (state.project === project && state.viewCut === cutId && error instanceof ApiFailure) notify.error(error, 'Viewing the cut');
   }
 }
 

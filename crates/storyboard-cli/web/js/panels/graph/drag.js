@@ -23,6 +23,8 @@ export function hitTarget(target) {
   if (!(target instanceof Element)) return { kind: 'canvas' };
   const ghost = target.closest('.ghost-slot');
   if (ghost) return { kind: 'ghost', id: ghost.dataset.ghost };
+  const bead = target.closest('.bead[data-clip-index]');
+  if (bead && state.viewCut) return { kind: 'bead', index: Number(bead.dataset.clipIndex) };
   const node = target.closest('.node');
   if (node) return { kind: 'shot', id: node.dataset.shot };
   const sticky = target.closest('.sticky-card');
@@ -31,7 +33,8 @@ export function hitTarget(target) {
   if (header) return { kind: 'scene', id: header.dataset.scene };
   const pill = target.closest('.cut-pill');
   if (pill) return { kind: 'pill', id: pill.dataset.cut };
-  if (target.closest('.graph-empty, .review, .frame-title-input')) return { kind: 'ui' };
+  // The graph's own dock tab (S19) belongs to the panel shell, not to a graph gesture.
+  if (target.closest('.graph-empty, .review, .frame-title-input, .dock-tab')) return { kind: 'ui' };
   return { kind: 'canvas' };
 }
 
@@ -63,10 +66,40 @@ export function finishGesture(event, cancelled) {
   try { els.graph.releasePointerCapture(event.pointerId); } catch { /* already released */ }
   if (current.type === 'pan') els.graph.classList.remove('panning');
   else if (current.type === 'marquee') { els.marquee.hidden = true; }
+  else if (current.type === 'bead') finishBead(current, event, cancelled);
   else if (current.type === 'drag') { if (cancelled) cancelDrag(); else dropDrag(event.altKey); }
   else if (current.type === 'press' && !current.shift && current.hit.kind === 'shot' && state.sel.shots.size > 1) {
     selectOnly('shot', current.hit.id);
   }
+}
+
+function beadAt(x, y) {
+  const bead = document.elementFromPoint(x, y)?.closest('.bead[data-clip-index]');
+  return bead && els.graph.contains(bead) ? bead : null;
+}
+
+function updateBead(gesture, x, y) {
+  for (const bead of els.graph.querySelectorAll('.bead.drop-target')) bead.classList.remove('drop-target');
+  const bead = beadAt(x, y);
+  const index = bead ? Number(bead.dataset.clipIndex) : NaN;
+  gesture.target = Number.isSafeInteger(index) && index >= 0 ? index : null;
+  if (gesture.target !== null && gesture.target !== gesture.index) bead.classList.add('drop-target');
+  els.chip.hidden = false;
+  els.chip.textContent = gesture.target !== null && gesture.target !== gesture.index
+    ? `Move clip ${gesture.index + 1} to ${gesture.target + 1}` : `Drag clip ${gesture.index + 1} onto another number`;
+  els.chip.style.transform = `translate(${x + 14}px, ${y + 16}px)`;
+}
+
+function finishBead(gesture, event, cancelled) {
+  if (!cancelled) updateBead(gesture, event.clientX, event.clientY);
+  els.chip.hidden = true;
+  for (const bead of els.graph.querySelectorAll('.bead.drop-target')) bead.classList.remove('drop-target');
+  if (cancelled || gesture.target === null || gesture.target === gesture.index) return;
+  if (state.project !== gesture.project || state.version !== gesture.version || state.viewCut !== gesture.cut) {
+    notify.status({ text: 'The cut changed during the drag. Try again.', error: true });
+    return;
+  }
+  commit([{ reorder_clip: { cut: gesture.cut, clip: gesture.clip, index: gesture.target } }], { base: gesture.version, what: 'Reorder clip' });
 }
 
 let hoveredFrame = null;
@@ -133,7 +166,7 @@ export function startDrag(press) {
   dragState = drag;
   setDragging(true);
   notify.hint(drag.kind === 'shot'
-    ? (state.viewCut ? 'Cut editing is not available yet. Dragging only moves.' : 'Drop on the line to reorder, Alt to only move')
+    ? (state.viewCut ? 'Drag a clip number to reorder the cut; dragging a shot only moves it.' : 'Drop on the line to reorder, Alt to only move')
     : drag.kind === 'sticky' ? 'Drop on a shot, panel or take to pin' : 'Moving the scene');
   els.chip.hidden = false;
 }
@@ -347,6 +380,16 @@ export function installDrag() {
       return;
     }
     if (event.button !== 0) return;
+    if (hit.kind === 'bead') {
+      const cut = state.doc.cuts.find((item) => item.id === state.viewCut);
+      const clip = cut?.clips[hit.index];
+      if (!clip) return;
+      event.preventDefault();
+      gesture = { type: 'bead', project: state.project, version: state.version, cut: cut.id,
+        clip: clip.id, index: hit.index, target: null };
+      capture(event.pointerId);
+      return;
+    }
     if (!isTextTarget(document.activeElement)) els.graph.focus({ preventScroll: true });
     if (hit.kind === 'shot') {
       if (event.shiftKey) toggleSelect('shot', hit.id);
@@ -373,6 +416,7 @@ export function installDrag() {
   els.graph.addEventListener('pointermove', (event) => {
     setPointer({ x: event.clientX, y: event.clientY, alt: event.altKey });
     if (!gesture) { hoverFrames(event); return; }
+    if (gesture.type === 'bead') { updateBead(gesture, event.clientX, event.clientY); return; }
     if (gesture.type === 'press') {
       if (Math.hypot(event.clientX - gesture.sx, event.clientY - gesture.sy) < 4) return;
       if (state.offline) { gesture = null; notify.status({ text: 'Offline: edits are paused.', error: true }); return; }

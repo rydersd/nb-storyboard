@@ -93,7 +93,7 @@ export function toggleInspector() {
 }
 
 registerPanel({
-  id: 'inspector', title: 'Inspector', region: 'inspector', order: 10,
+  id: 'inspector', title: 'Inspector', region: 'inspector', order: 10, dock: { defaultDock: 'right', shortcut: 'Mod+Alt+2' },
   mount(el, ctx) {
     els.inspector = el.closest('[data-region]');
     els.inspectorRoot = el;

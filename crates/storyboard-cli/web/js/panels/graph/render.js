@@ -6,8 +6,8 @@ import { panelUrl } from '../../core/api.js';
 import { $, els, h, ICON_COPY, ICON_PLUS, iconButton, svg } from '../../core/dom.js';
 import { KIND_GLYPH, KIND_LABEL, shotStatus, STATUS_LABEL, takeOf } from '../../core/model.js';
 import { getNodeBadges, registerNodeBadge, registerPanel } from '../../core/registry.js';
-import { notify, state } from '../../core/store.js';
-import { fmtSeconds, stickyAuthor } from '../../core/util.js';
+import { notify, selectOnly, state } from '../../core/store.js';
+import { debounce, fmtSeconds, stickyAuthor } from '../../core/util.js';
 import { installDrag, startRenameScene } from './drag.js';
 import { GHOST, NODE_H, NODE_THUMB_H, NODE_W, PILL_H, PILL_W, portIn, portOut, sampleSegments, segmentsPath, wireSegments, worldBounds } from './layout.js';
 import { applyView, frameBox, installViewport } from './viewport.js';
@@ -47,6 +47,24 @@ export const stickyEls = new Map();  // sticky id -> record
 export const pillEls = new Map();    // clip key -> element
 export let storyWires = [];          // [{from, to, segments, sample, el}]
 export const wiresByShot = new Map();
+const THUMB_WIDTHS = [240, 360, 480, 720, 960, 1440, 1920];
+let previewWidth = 0;
+
+export function thumbnailRenderWidth(zoom = state.view.z, pixelRatio = window.devicePixelRatio || 1) {
+  const needed = NODE_W * zoom * pixelRatio;
+  return THUMB_WIDTHS.find((width) => width >= needed) || 1920;
+}
+
+const refreshThumbnailResolution = debounce(() => {
+  if (state.doc && state.project) renderNodes(!!state.viewCut);
+}, 120);
+
+function onViewChanged() {
+  const nextWidth = thumbnailRenderWidth();
+  if (previewWidth === nextWidth) return;
+  previewWidth = nextWidth;
+  refreshThumbnailResolution();
+}
 
 export function renderGraph() {
   const doc = state.doc;
@@ -54,6 +72,7 @@ export function renderGraph() {
   els.graph.classList.toggle('viewing-cut', viewingCut);
   renderGraphEmpty();
   renderFrames();
+  previewWidth = thumbnailRenderWidth();
   renderNodes(viewingCut);
   renderStickies();
   renderStoryWires();
@@ -66,12 +85,11 @@ export function renderGraphEmpty() {
   const box = els.graphEmpty;
   box.replaceChildren();
   if (!state.project) {
-    const root = state.workspace?.root || 'this folder';
-    const line = `storyboard new my-film --title "My Film"`;
+    const hasProjects = !!state.workspace?.projects?.length;
     box.append(
-      h('h2', { text: `No projects in ${root}.` }),
-      h('p', { text: `Create one from a terminal in that folder, then it appears here.` }),
-      cliLine(line),
+      h('h2', { text: hasProjects ? 'No project open.' : 'No projects yet.' }),
+      h('p', { text: hasProjects ? 'Open a saved project or create a new one.' : 'Create a project to start your storyboard.' }),
+      h('button', { class: 'btn primary', type: 'button', text: 'Choose project', onclick: () => els.projectButton.click() }),
     );
     box.hidden = !state.workspace;
     return;
@@ -108,11 +126,13 @@ export function renderFrames() {
       const num = h('span', { class: 'frame-num' });
       const title = h('span', { class: 'frame-title' });
       const chip = h('span', { class: 'frame-chip', hidden: true });
-      const header = h('div', { class: 'frame-header', dataset: { scene: scene.id } }, num, title, chip);
+      const orderHandle = h('button', { class: 'scene-order-handle', type: 'button', text: '↔', title: 'Drag to reorder scene', 'aria-label': 'Drag to reorder scene', dataset: { reorderKind: 'scene', reorderId: scene.id } });
+      orderHandle.addEventListener('click', (event) => { event.stopPropagation(); selectOnly('scene', scene.id); });
+      const header = h('div', { class: 'frame-header', dataset: { scene: scene.id } }, orderHandle, num, title, chip);
       const ghost = h('button', { class: 'ghost-slot', type: 'button', html: ICON_PLUS, dataset: { ghost: scene.id } });
       const empty = h('div', { class: 'frame-empty', text: 'Empty scene' });
       const el = h('div', { class: 'frame', dataset: { scene: scene.id } }, header, empty, ghost);
-      rec = { el, header, num, title, chip, ghost, empty, sig: '' };
+      rec = { el, header, num, title, chip, ghost, empty, orderHandle, sig: '' };
       frameEls.set(scene.id, rec);
       els.framesLayer.append(el);
     }
@@ -175,7 +195,7 @@ export function renderNodes(viewingCut) {
     const p = layout.shots.get(id);
     rec.el.style.transform = `translate(${p.x}px, ${p.y}px)`;
     rec.el.classList.toggle('selected', state.sel.shots.has(id));
-    rec.el.classList.toggle('dimmed', viewingCut && !inCut.has(id));
+    rec.el.classList.toggle('dimmed', (viewingCut && !inCut.has(id)) || !!(state.shotFilter && !state.shotFilter.has(id)));
   }
   for (const [id, rec] of nodeEls) if (!seen.has(id)) { rec.el.remove(); nodeEls.delete(id); }
 }
@@ -200,12 +220,13 @@ export function createNode(id) {
 export function patchNode(rec, entry, badgeCtx) {
   const { shot } = entry;
   const status = shotStatus(shot);
-  const shotSig = state.model.signatures.get(shot.id) + state.sourceEpoch + NODE_THUMB_H;
+  const width = thumbnailRenderWidth();
+  const shotSig = `${state.model.signatures.get(shot.id)}/${state.sourceEpoch}/${NODE_THUMB_H}/${width}`;
   if (rec.shotSig !== shotSig) {
     rec.shotSig = shotSig;
     const take = takeOf(shot, shot.selected_take) || shot.takes[0];
     const panel = take?.panels[0];
-    rec.nextUrl = panel ? panelUrl(shot.id, take.id, panel, 240) : '';
+    rec.nextUrl = panel ? panelUrl(shot.id, take.id, panel, width) : '';
   }
   const badges = nodeBadges(shot, badgeCtx);
   const sig = JSON.stringify([entry.seq, shot.title, shot.duration, status, badges, rec.nextUrl, NODE_THUMB_H]);
@@ -237,13 +258,13 @@ function nodeBadges(shot, badgeCtx) {
     }
     for (const d of [].concat(result ?? [])) {
       if (!d) continue;
-      out[badge.slot === 'top' ? 'top' : 'meta'].push({ text: String(d.text ?? ''), title: d.title, class: d.class, dot: d.dot ? true : undefined });
+      out[badge.slot === 'top' ? 'top' : 'meta'].push({ text: String(d.text ?? ''), title: d.title, class: d.class, dot: d.dot ? true : undefined, index: d.index });
     }
   }
   return out;
 }
 function badgeElement(d) {
-  return h('span', { class: d.class, title: d.title }, d.text, d.dot ? h('i', { class: 'dot' }) : null);
+  return h('span', { class: d.class, title: d.title, dataset: d.index == null ? null : { clipIndex: d.index } }, d.text, d.dot ? h('i', { class: 'dot' }) : null);
 }
 
 /** Swaps a thumbnail without a blank flash: the old image stays at 60% until the new one is decoded. */
@@ -419,13 +440,13 @@ registerNodeBadge({
 });
 registerNodeBadge({
   id: 'clips', title: 'Clip numbers in the viewed cut', order: 40, slot: 'top',
-  render: (shot, ctx) => ctx.clips.map((n) => ({ class: 'bead', text: String(n) })),
+  render: (shot, ctx) => ctx.clips.map((n) => ({ class: 'bead', text: String(n), index: n - 1, title: `Drag clip ${n} to another numbered bead to reorder` })),
 });
 
 // ---------------------------------------------------------------- the panel
 
 registerPanel({
-  id: 'graph', title: 'Shot graph', region: 'graph', order: 10,
+  id: 'graph', title: 'Shot graph', region: 'graph', order: 10, dock: { defaultDock: 'center', shortcut: 'Mod+Alt+1' },
   mount(el, ctx) {
     el.innerHTML = GRAPH_HTML;
     const q = (selector) => $(selector, el);
@@ -438,7 +459,7 @@ registerPanel({
     // the drag chip follows the cursor over both the graph and the inspector
     document.body.append(els.chip);
     els.chip.style.position = 'fixed';
-    installViewport(ctx);
+    installViewport(ctx, onViewChanged);
     installDrag(ctx);
     ctx.store.on('doc', (info) => {
       if (!state.doc) return;
@@ -449,6 +470,7 @@ registerPanel({
       updateSelectionClasses();
       if (info?.focus && info.type === 'shot') nodeEls.get(info.id)?.el.focus({ preventScroll: true });
     });
+    ctx.store.on('filter', () => renderNodes(!!state.viewCut));
     ctx.store.on('remote', ({ who, shots, stickies }) => {
       for (const id of shots) flash(nodeEls.get(id)?.el, who);
       for (const id of stickies) flash(stickyEls.get(id)?.el, who);

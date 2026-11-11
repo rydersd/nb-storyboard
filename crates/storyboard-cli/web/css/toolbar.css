@@ -15,6 +15,44 @@
 .tb-button svg { width: 12px; height: 12px; flex: none; }
 .tb-button .chev { color: var(--text-faint); }
 .tb-label { color: var(--text-faint); }
+.workbench-search { width: min(190px, 20vw); height: 27px; padding: 0 8px; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-node); }
+.workbench-filter { height: 27px; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-node); }
+.workbench-sticky-filter { display: inline-flex; gap: 4px; align-items: center; color: var(--text-dim); font-size: var(--fs-s); white-space: nowrap; }
+.history-popover { width: min(420px, calc(100vw - 24px)); max-height: min(70vh, 620px); overflow: auto; padding: 12px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-frame); box-shadow: var(--pop-shadow); }
+.history-popover h2 { margin: 0 0 8px; font-size: var(--fs-l); }
+.history-list { display: grid; gap: 5px; }
+.history-row { display: grid; gap: 2px; width: 100%; padding: 7px 8px; text-align: left; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-node); }
+.history-row:not(:disabled):hover { border-color: var(--select); } .history-row.agent { border-left: 3px solid var(--agent); } .history-row.human { border-left: 3px solid var(--human); }
+.history-meta, .history-shot { color: var(--text-dim); font-size: var(--fs-s); } .history-row:disabled { opacity: 0.62; cursor: default; }
+.source-browser { position: fixed; z-index: 40; top: 42px; left: 12px; width: min(440px, calc(100vw - 24px)); max-height: min(70vh, 620px); overflow: auto; padding: 12px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-frame); box-shadow: var(--pop-shadow); }
+.source-browser > header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.source-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; align-items: center; padding: 7px; border-top: 1px solid var(--border); }
+.source-row strong { min-width: 0; overflow-wrap: anywhere; font: var(--fs-s) var(--mono); }.source-row small, .source-missing { color: var(--text-dim); font-size: var(--fs-s); }.source-missing { color: var(--status-changes); }
+.tb-muted { color: var(--text-dim); font-size: var(--fs-s); white-space: nowrap; }
+.import-shot-form {
+  position: fixed; z-index: 40; top: 42px; right: 12px; width: min(320px, calc(100vw - 24px));
+  display: grid; gap: 10px; padding: 14px; background: var(--surface); border: 1px solid var(--border-strong);
+  border-radius: var(--r-frame); box-shadow: var(--pop-shadow);
+}
+.import-movie-form { width: min(440px, calc(100vw - 24px)); max-height: calc(100vh - 54px); overflow-y: auto; }
+.claude-run-form { width: min(460px, calc(100vw - 24px)); max-height: calc(100vh - 54px); overflow-y: auto; }
+.claude-run-form textarea { width: 100%; padding: 7px; resize: vertical; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-node); }
+.claude-run-output { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-s); }
+.import-movie-preview { display: block; width: 100%; max-height: 240px; background: #000; border-radius: var(--r-node); }
+.import-movie-marks { display: flex; flex-wrap: wrap; gap: 5px; }
+.import-movie-suggest { display: flex; align-items: end; gap: 8px; }
+.import-movie-suggest label { flex: 1; }
+.import-movie-mark { display: inline-flex; align-items: center; gap: 5px; padding: 2px 5px; border: 1px solid var(--border); border-radius: var(--r-node); font-size: var(--fs-s); }
+.import-movie-seek { border: 0; padding: 0; background: transparent; color: var(--cut); cursor: pointer; font: inherit; }
+.import-movie-remove { border: 0; background: transparent; color: var(--text-dim); cursor: pointer; }
+.import-shot-form label { display: grid; gap: 3px; color: var(--text-dim); font-size: var(--fs-s); }
+.import-shot-form input, .import-shot-form select {
+  width: 100%; padding: 5px 7px; background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--r-node); color: var(--text);
+}
+.import-shot-muted { color: var(--text-dim); font-size: var(--fs-s); overflow-wrap: anywhere; }
+.import-shot-error { color: var(--status-changes); font-size: var(--fs-s); overflow-wrap: anywhere; }
+.import-shot-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .project-button { font-weight: 600; font-size: var(--fs-l); max-width: 34vw; }
 .project-title { overflow: hidden; text-overflow: ellipsis; }
 .spinner {

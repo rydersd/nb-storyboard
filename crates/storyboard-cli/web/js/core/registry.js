@@ -18,9 +18,10 @@ function unique(kind, list, id) {
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
 
 /**
- * A panel: {id, title, region, order?, mount(el, ctx) -> {update?(info), unmount?()}}.
+ * A panel: {id, title, region, order?, dock?: {defaultDock, shortcut}, mount(el, ctx) -> {update?(info), visibilityChanged?(open), unmount?()}}.
  * region is one of the page's data-region names (toolbar, banner, graph, inspector, status, overlay).
- * mount() gets an empty element of its own; update() runs after every document change.
+ * dock panels are wrapped by the S19 shell and can move to left, right, bottom or hidden. mount()
+ * gets an empty element of its own; update() runs after every document change while visible.
  */
 export function registerPanel(panel) {
   need('panel', panel, { id: 'string', title: 'string', region: 'string', mount: 'function' });
@@ -92,10 +93,14 @@ export function showPanelError(el, owner, error) {
 
 /** Runs fn; an exception shows in el (see showPanelError) and returns undefined. */
 export function guard(owner, el, fn) {
+  const start = globalThis.performance?.now?.();
   try {
     return fn();
   } catch (error) {
     showPanelError(el, owner, error);
     return undefined;
+  } finally {
+    const elapsed = start === undefined ? 0 : globalThis.performance.now() - start;
+    if (elapsed > 60) console.error(`[workbench] interaction budget exceeded by ${owner}: ${elapsed.toFixed(1)} ms`);
   }
 }

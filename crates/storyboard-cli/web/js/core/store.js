@@ -3,6 +3,7 @@
 // through commit()/undo() in api.js.
 
 import { buildModel, normalize, takeOf } from './model.js';
+import { freezeDocument } from './document-freeze.js';
 import { eventAuthor } from './util.js';
 import { computeLayout, setFormat } from '../panels/graph/layout.js';
 
@@ -31,6 +32,7 @@ const S = {
   loading: false,
   applyEpoch: 0,
   pointer: null,            // last pointer position over the graph, client coords
+  shotFilter: null,         // Set of graph shots matching the toolbar filter, or null
   remoteName: null,         // author of the remote change being drawn, while it is drawn
 };
 
@@ -118,6 +120,7 @@ function pruneSelection() {
  */
 export function applyServer(doc, version, { self = false, meta = null, initial = false } = {}) {
   normalize(doc);
+  freezeDocument(doc);
   S.applyEpoch++;
   if (!initial && !self && version === S.version) return false;
   if (S.dragging) { S.deferred = { doc, version, meta: self ? null : meta }; S.version = version; return false; }
@@ -149,7 +152,7 @@ export function adoptDeferred() {
 }
 
 /** Draws a local preview of a write (optimisticCommit); revertDraft() returns to the server's copy. */
-export function setDraft(doc) { S.doc = doc; refresh(); }
+export function setDraft(doc) { S.doc = freezeDocument(doc); refresh(); }
 export function revertDraft() { S.doc = S.confirmed; refresh(); }
 
 // ---------------------------------------------------------------- selection
@@ -205,6 +208,7 @@ export function selectAllShots() {
 /** Viewport pan and zoom; the caller redraws (applyView). */
 export function setView(partial) { Object.assign(S.view, partial); }
 export function setPointer(pointer) { S.pointer = pointer; }
+export function setShotFilter(ids) { S.shotFilter = ids; emit('filter', ids); }
 export function setDragging(dragging) { S.dragging = dragging; }
 export function setViewCut(cutId) { S.viewCut = cutId; }
 export function setSequence(sequence) { S.sequence = sequence; }
@@ -246,5 +250,6 @@ export function beginProject(name, result, saved) {
 }
 export function endProject() {
   S.project = null; S.doc = null; S.confirmed = null; S.version = null; S.model = null; S.layout = null;
+  S.sequence = null; S.viewCut = null; S.shotUi.clear(); S.myCommits = []; S.deferred = null;
   S.primary = null; S.sel = { shots: new Set(), stickies: new Set(), scene: null };
 }

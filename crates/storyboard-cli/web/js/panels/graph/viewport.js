@@ -1,20 +1,27 @@
 // Pan and zoom of the graph: wheel, pinch, framing, the zoom readout, and restoring a project's view.
 
 import { els, h } from '../../core/dom.js';
+import { saveViewport } from '../../core/api.js';
 import { registerCommand, registerPanel } from '../../core/registry.js';
 import { setView, state } from '../../core/store.js';
 import { clamp, debounce, prefs } from '../../core/util.js';
+import { viewportPayload } from '../../core/viewport-cache.js';
 import { NODE_H, NODE_W, worldBounds } from './layout.js';
 import { isReviewOpen } from '../review.js';
 
 export const ZOOM_MIN = 0.1;
 export const ZOOM_MAX = 4;
 let gestureScale = 1;
+let notifyViewChange = () => {};
 
 export const saveView = debounce(() => {
   if (!state.project) return;
-  prefs.set(`view:${state.project}`, { x: state.view.x, y: state.view.y, z: state.view.z, cut: state.viewCut });
-}, 300);
+  const project = state.project;
+  saveViewport(project, viewportPayload(state.view, state.viewCut)).catch(() => {
+    // Only a failed cache route falls back to browser-local state.
+    prefs.set(`view:${project}`, { x: state.view.x, y: state.view.y, z: state.view.z, cut: state.viewCut });
+  });
+}, 1000);
 
 export function applyView() {
   const { x, y, z } = state.view;
@@ -24,6 +31,7 @@ export function applyView() {
   els.graph.style.backgroundSize = `${24 * z}px ${24 * z}px`;
   els.graph.style.backgroundPosition = `${x}px ${y}px`;
   if (els.zoom) els.zoom.textContent = `${Math.round(z * 100)}%`;
+  notifyViewChange();
   saveView();
 }
 export function zoomAt(clientX, clientY, factor) {
@@ -67,7 +75,8 @@ export function ensureVisible(shotId) {
 }
 
 /** Wheel and pinch on the graph, and the viewport's subscriptions. Called by the graph panel's mount. */
-export function installViewport(ctx) {
+export function installViewport(ctx, onViewChanged = () => {}) {
+  notifyViewChange = onViewChanged;
   els.graph.addEventListener('wheel', (event) => {
     if (!state.doc || isReviewOpen()) return;
     event.preventDefault();
@@ -113,7 +122,19 @@ export function installViewport(ctx) {
 registerPanel({
   id: 'zoom', title: 'Zoom', region: 'status', order: 20,
   mount(el) {
-    els.zoom = h('span', { id: 'status-zoom', class: 'status-zoom', text: '100%' });
+    els.zoom = h('button', {
+      id: 'status-zoom', class: 'status-zoom', type: 'button', text: '100%',
+      title: 'Zoom to a shot-sized view', 'aria-label': 'Zoom to a shot-sized view',
+      onclick: () => {
+        const selected = state.primary?.type === 'shot' ? state.primary.id : null;
+        const bounds = selected && worldBounds([selected]);
+        if (bounds) frameBox(bounds, 1);
+        else {
+          const rect = els.graph.getBoundingClientRect();
+          zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, 1 / state.view.z);
+        }
+      },
+    });
     el.append(els.zoom);
     return {};
   },

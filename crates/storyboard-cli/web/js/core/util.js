@@ -16,6 +16,11 @@ export function fmtDuration(frames, fps) {
   const minutes = Math.floor(seconds / 60);
   return `${minutes}:${String(Math.round(seconds % 60)).padStart(2, '0')}`;
 }
+/** A compact timeline clock for project-list summaries. */
+export function fmtClock(frames, fps) {
+  const seconds = Math.max(0, Math.round((Number(frames) || 0) / (Number(fps) || 24)));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
 export function relTime(iso) {
   const then = Date.parse(iso);
   if (Number.isNaN(then)) return '';

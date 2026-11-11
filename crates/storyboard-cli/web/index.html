@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/css/tokens.css">
 <link rel="stylesheet" href="/css/base.css">
 <link rel="stylesheet" href="/css/toolbar.css">
+<link rel="stylesheet" href="/css/player.css">
 <link rel="stylesheet" href="/css/graph.css">
 <link rel="stylesheet" href="/css/stickies.css">
 <link rel="stylesheet" href="/css/inspector.css">
@@ -23,10 +24,14 @@
 <div id="app" class="app">
   <header class="toolbar" role="toolbar" aria-label="Project" data-region="toolbar"></header>
   <div class="slot" data-region="banner"></div>
-  <main class="main">
-    <section id="graph" class="graph" tabindex="0" aria-label="Shot graph" data-region="graph"></section>
+  <main id="panel-shell" class="main panel-shell">
+    <aside class="dock-stack dock-left" data-dock="left" aria-label="Left panel dock"></aside>
+    <section id="graph" class="graph workbench-panel" tabindex="0" aria-label="Shot graph" data-region="graph"></section>
     <div id="inspector-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize inspector" tabindex="0"></div>
-    <aside id="inspector" class="inspector" aria-label="Inspector" data-region="inspector"></aside>
+    <aside id="inspector" class="inspector workbench-panel" aria-label="Inspector" data-region="inspector"></aside>
+    <aside class="dock-stack dock-right" data-dock="right" aria-label="Right panel dock"></aside>
+    <section class="dock-stack dock-bottom" data-dock="bottom" aria-label="Bottom panel dock"></section>
+    <div class="panel-drop-preview" hidden aria-hidden="true"></div>
   </main>
   <footer class="statusbar" data-region="status"></footer>
   <div class="slot" data-region="overlay"></div>

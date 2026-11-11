@@ -68,7 +68,6 @@ export function connectEvents() {
       notify.status({ text: `${state.project} is no longer in the workspace.`, error: true });
       closeProject();
     }
-    if (!state.project && workspace.projects.length) openProject(workspace.projects[0].project);
   });
   events.addEventListener('source', (event) => {
     let data;

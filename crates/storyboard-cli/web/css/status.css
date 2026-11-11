@@ -15,7 +15,11 @@
 .status-left .who.human { color: var(--human); }
 .status-left.error { color: var(--status-changes); }
 .status-hint { white-space: nowrap; }
-.status-zoom { font-family: var(--mono); font-variant-numeric: tabular-nums; min-width: 4ch; text-align: right; }
+.status-zoom {
+  font-family: var(--mono); font-variant-numeric: tabular-nums; min-width: 4ch; text-align: right;
+  background: none; border: 0; padding: 0; color: inherit; cursor: pointer;
+}
+.status-zoom:hover { color: var(--text); }
 .statusbar .icon-button { width: 18px; height: 18px; font-size: var(--fs-s); }
 
 /* ---------------------------------------------------------------- toasts */

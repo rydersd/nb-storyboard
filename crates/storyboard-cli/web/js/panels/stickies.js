@@ -228,10 +228,10 @@ registerInspectorSection({
   },
 });
 
-// no visible element of its own: the free-sticky draft lives on the graph's stickies layer
 registerPanel({
-  id: 'stickies', title: 'Stickies', region: 'graph', order: 15,
+  id: 'stickies', title: 'Stickies', region: 'graph', order: 15, dock: { defaultDock: 'left', shortcut: 'Mod+Alt+3' },
   mount(el, ctx) {
+    el.append(h('button', { class: 'btn small', type: 'button', text: 'New sticky', onclick: () => newSticky() }));
     ctx.store.on('beforeProjectChange', () => cancelFreeSticky());
     return {};
   },
