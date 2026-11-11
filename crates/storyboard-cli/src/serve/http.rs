@@ -22,17 +22,25 @@ pub(super) struct Bytes {
 }
 
 pub(super) fn read_body(request: &mut Request) -> Result<Value, ApiError> {
+    let bytes = read_bytes(request, MAX_BODY)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| ops_api::validation(format!("request body is not JSON: {error}")))
+}
+
+pub(super) fn read_bytes(request: &mut Request, max: u64) -> Result<Vec<u8>, ApiError> {
     let mut bytes = Vec::new();
     request
         .as_reader()
-        .take(MAX_BODY + 1)
+        .take(max + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| ops_api::validation(format!("request body: {error}")))?;
-    if bytes.len() as u64 > MAX_BODY {
-        return Err(ops_api::validation("request body is larger than 8 MB"));
+    if bytes.len() as u64 > max {
+        return Err(ops_api::validation(format!(
+            "request body is larger than {} MB",
+            max / 1024 / 1024
+        )));
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|error| ops_api::validation(format!("request body is not JSON: {error}")))
+    Ok(bytes)
 }
 
 pub(super) fn status_for(value: &Value) -> u16 {

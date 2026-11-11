@@ -4,7 +4,10 @@ use std::{
     collections::HashMap,
     io::Write,
     path::{Path, PathBuf},
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        atomic::Ordering,
+        mpsc::{self, RecvTimeoutError, SyncSender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -14,7 +17,35 @@ use storyboard_core::Author;
 use storyboard_store::{Change, Workspace, open_workspace, watch};
 use tiny_http::Request;
 
+use super::http::text_response;
 use super::{RESCAN_EVERY, State, project_name};
+
+const MAX_EVENT_STREAMS: usize = 32;
+const EVENT_QUEUE_FRAMES: usize = 64;
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(3);
+
+pub(super) struct EventClient {
+    id: u64,
+    sender: SyncSender<String>,
+}
+
+struct EventSlot<'a> {
+    state: &'a State,
+    id: u64,
+}
+
+impl Drop for EventSlot<'_> {
+    fn drop(&mut self) {
+        self.state
+            .clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|client| client.id != self.id);
+        self.state
+            .active_event_streams
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub(super) fn broadcast(state: &State, event: &str, data: &Value) {
     let frame = format!("event: {event}\ndata: {data}\n\n");
@@ -22,7 +53,7 @@ pub(super) fn broadcast(state: &State, event: &str, data: &Value) {
         .clients
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    clients.retain(|client| client.send(frame.clone()).is_ok());
+    clients.retain(|client| client.sender.try_send(frame.clone()).is_ok());
 }
 
 pub(super) fn project_list(root: &Path) -> Vec<PathBuf> {
@@ -107,12 +138,24 @@ pub(super) fn author_label(author: &Author) -> String {
 /// Server-sent events, written straight to the connection and flushed per event. tiny_http's own
 /// response path buffers chunked bodies, which would hold events back.
 pub(super) fn events(state: &State, request: Request) {
-    let (sender, receiver) = mpsc::channel::<String>();
+    if state
+        .active_event_streams
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            (active < MAX_EVENT_STREAMS).then_some(active + 1)
+        })
+        .is_err()
+    {
+        let _ = request.respond(text_response(503, "too many live-update connections"));
+        return;
+    }
+    let id = state.next_event_id.fetch_add(1, Ordering::Relaxed);
+    let _slot = EventSlot { state, id };
+    let (sender, receiver) = mpsc::sync_channel::<String>(EVENT_QUEUE_FRAMES);
     state
         .clients
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(sender);
+        .push(EventClient { id, sender });
     let mut writer = request.into_writer();
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n: connected\n\n";
     if writer
@@ -123,7 +166,7 @@ pub(super) fn events(state: &State, request: Request) {
         return;
     }
     loop {
-        let frame = match receiver.recv_timeout(Duration::from_secs(15)) {
+        let frame = match receiver.recv_timeout(HEARTBEAT_EVERY) {
             Ok(frame) => frame,
             Err(RecvTimeoutError::Timeout) => ": keep-alive\n\n".to_string(),
             Err(RecvTimeoutError::Disconnected) => return,
