@@ -269,7 +269,12 @@ fn redo_reapplies_the_latest_undone_occurrence_and_records_its_target() {
 fn stale_redo_does_not_switch_to_a_different_undone_commit() {
     let directory = project();
     let initial = open(directory.path()).expect("open").version;
-    let scene_a = commit_one(directory.path(), &initial, add_scene("scene-a"), Author::Human);
+    let scene_a = commit_one(
+        directory.path(),
+        &initial,
+        add_scene("scene-a"),
+        Author::Human,
+    );
     let scene_b = commit_one(
         directory.path(),
         &scene_a.version,
@@ -289,7 +294,10 @@ fn stale_redo_does_not_switch_to_a_different_undone_commit() {
         }) => {
             assert_eq!(current_version, undo_a.version);
             assert_eq!(
-                intervening.iter().map(|record| &record.version).collect::<Vec<_>>(),
+                intervening
+                    .iter()
+                    .map(|record| &record.version)
+                    .collect::<Vec<_>>(),
                 vec![&undo_a.version],
                 "the stale tab must be shown the history it missed"
             );
@@ -297,7 +305,10 @@ fn stale_redo_does_not_switch_to_a_different_undone_commit() {
         other => panic!("stale redo must conflict instead of redoing scene A: {other:?}"),
     }
     let document = open(directory.path()).expect("open").project;
-    assert!(document.scenes.is_empty(), "stale redo must not redo scene A");
+    assert!(
+        document.scenes.is_empty(),
+        "stale redo must not redo scene A"
+    );
 }
 
 #[test]

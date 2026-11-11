@@ -370,6 +370,15 @@ fn author_redo_mut<'a>(state: &'a mut HistoryState, author: &Author) -> &'a mut 
     state.redo.last_mut().expect("just pushed")
 }
 
+fn redo_selection(state: &HistoryState, author: &Author, steps: usize) -> Vec<UndoneOccurrence> {
+    state
+        .redo
+        .iter()
+        .find(|entry| entry.author.as_ref() == Some(author))
+        .map(|entry| entry.undone.iter().rev().take(steps).cloned().collect())
+        .unwrap_or_default()
+}
+
 fn history_state(records: &[CommitRecord]) -> HistoryState {
     let mut state = HistoryState::default();
     for (record_index, record) in records.iter().enumerate() {
@@ -441,7 +450,7 @@ fn effective_later_positions(
 
 pub fn redo(
     dir: &Path,
-    _base_version: &str,
+    base_version: &str,
     author: Author,
     steps: usize,
 ) -> Result<CommitRecord, CommitError> {
@@ -456,12 +465,39 @@ pub fn redo(
     let records = synchronize_external_edit(dir, &project, &project_bytes, &current_version)
         .map_err(CommitError::Store)?;
     let state = history_state(&records);
-    let selected: Vec<_> = state
-        .redo
-        .iter()
-        .find(|entry| entry.author.as_ref() == Some(&author))
-        .map(|entry| entry.undone.iter().rev().take(steps).cloned().collect())
-        .unwrap_or_default();
+    let selected = redo_selection(&state, &author, steps);
+    if base_version != current_version {
+        let Some(intervening) = records_since_from(&records, base_version) else {
+            return Err(CommitError::Conflict {
+                current_version,
+                reason: "base version is not in local history".into(),
+                intervening: Vec::new(),
+            });
+        };
+        if intervening
+            .last()
+            .is_none_or(|record| record.version != current_version)
+        {
+            return Err(CommitError::Conflict {
+                current_version,
+                reason: "history does not reach the on-disk project".into(),
+                intervening: intervening.iter().map(CommitSummary::from).collect(),
+            });
+        }
+        let base_state = history_state(&records[..records.len() - intervening.len()]);
+        let requested = redo_selection(&base_state, &author, steps);
+        if requested
+            .iter()
+            .map(|entry| entry.target)
+            .ne(selected.iter().map(|entry| entry.target))
+        {
+            return Err(CommitError::Conflict {
+                current_version,
+                reason: "redo target changed since base version".into(),
+                intervening: intervening.iter().map(CommitSummary::from).collect(),
+            });
+        }
+    }
     if selected.len() != steps {
         return Err(CommitError::Conflict {
             current_version,
