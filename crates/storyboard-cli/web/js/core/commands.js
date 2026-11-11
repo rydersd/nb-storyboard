@@ -2,7 +2,7 @@
 
 import { isTextTarget } from './dom.js';
 import { closePopover, isPopoverOpen } from './popover.js';
-import { context, getCommand, getCommands } from './registry.js';
+import { context, getCommand, getCommands, guard } from './registry.js';
 import { notify, state } from './store.js';
 
 const keyFilters = [];
@@ -54,19 +54,19 @@ function findCommand(event, global) {
     if (command.global !== global) continue;
     for (const combo of command.keys) {
       const score = comboScore(combo, event);
-      if (score > bestScore && (!command.when || command.when(context(), event))) { best = command; bestScore = score; }
+      if (score > bestScore && (!command.when || guard(`Command "${command.id}"`, null, () => command.when(context(), event)))) {
+        best = command;
+        bestScore = score;
+      }
     }
   }
   return best;
 }
 
 function execute(command, event) {
-  try {
-    command.run(context(), event);
-  } catch (error) {
-    console.error(`[workbench] command ${command.id} failed:`, error);
+  guard(`Command "${command.id}"`, null, () => command.run(context(), event), (error) => {
     notify.error({ message: `${command.title} failed: ${error.message}` }, null);
-  }
+  });
 }
 
 /** Runs a registered command by id (toolbar buttons, menus). Returns false for an unknown id. */

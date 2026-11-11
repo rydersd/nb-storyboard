@@ -25,7 +25,11 @@ export function resetInspector(key) {
   insp.sigs = {};
   insp.previewUrl = '';
   insp.previewObjectUrl = '';
-  for (const section of insp.sections) section.handle?.unmount?.();
+  for (const section of insp.sections) {
+    if (section.handle?.unmount) {
+      guard(`Inspector section "${section.def.title}"`, section.slot, () => section.handle.unmount());
+    }
+  }
   insp.sections = [];
   els.inspectorRoot.replaceChildren();
 }

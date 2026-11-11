@@ -5,7 +5,7 @@ import { addScene } from '../../core/actions.js';
 import { panelUrl } from '../../core/api.js';
 import { $, els, h, ICON_COPY, ICON_PLUS, iconButton, svg } from '../../core/dom.js';
 import { KIND_GLYPH, KIND_LABEL, shotStatus, STATUS_LABEL, takeOf } from '../../core/model.js';
-import { getNodeBadges, registerNodeBadge, registerPanel } from '../../core/registry.js';
+import { getNodeBadges, guard, registerNodeBadge, registerPanel } from '../../core/registry.js';
 import { notify, selectOnly, state } from '../../core/store.js';
 import { debounce, fmtSeconds, stickyAuthor } from '../../core/util.js';
 import { installDrag, startRenameScene } from './drag.js';
@@ -244,16 +244,13 @@ export function patchNode(rec, entry, badgeCtx) {
   setThumb(rec, rec.nextUrl);
 }
 
-const failedBadges = new Set();
 /** Every registered badge's descriptors for a shot, by slot. A failing badge shows '!' on the node. */
 function nodeBadges(shot, badgeCtx) {
   const out = { meta: [], top: [] };
   for (const badge of getNodeBadges()) {
-    let result;
-    try {
-      result = badge.render(shot, badgeCtx);
-    } catch (error) {
-      if (!failedBadges.has(badge.id)) { failedBadges.add(badge.id); console.error(`[workbench] node badge ${badge.id} failed:`, error); }
+    let error = null;
+    let result = guard(`Node badge "${badge.id}"`, null, () => badge.render(shot, badgeCtx), (caught) => { error = caught; });
+    if (error) {
       result = { text: '!', class: 'badge-error', title: `${badge.title || badge.id} failed: ${error.message}` };
     }
     for (const d of [].concat(result ?? [])) {

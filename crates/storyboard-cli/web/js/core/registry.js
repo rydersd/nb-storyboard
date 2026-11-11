@@ -91,16 +91,32 @@ export function showPanelError(el, owner, error) {
   box.textContent = `${owner} failed: ${error?.message || error}`;
 }
 
-/** Runs fn; an exception shows in el (see showPanelError) and returns undefined. */
-export function guard(owner, el, fn) {
+/** Runs an extension hook in one timed, failure-isolated boundary. */
+export function guard(owner, el, fn, onError = null) {
   const start = globalThis.performance?.now?.();
-  try {
-    return fn();
-  } catch (error) {
+  const failed = (error) => {
     showPanelError(el, owner, error);
+    onError?.(error);
+  };
+  let result;
+  try {
+    result = fn();
+  } catch (error) {
+    failed(error);
     return undefined;
-  } finally {
-    const elapsed = start === undefined ? 0 : globalThis.performance.now() - start;
-    if (elapsed > 60) console.error(`[workbench] interaction budget exceeded by ${owner}: ${elapsed.toFixed(1)} ms`);
   }
+  const elapsed = start === undefined ? 0 : globalThis.performance.now() - start;
+  if (elapsed > 60) console.error(`[workbench] interaction budget exceeded by ${owner}: ${elapsed.toFixed(1)} ms`);
+  let then;
+  try {
+    then = result?.then;
+  } catch (error) {
+    failed(error);
+    return undefined;
+  }
+  if (typeof then === 'function') {
+    Promise.resolve(result).catch(failed);
+    return undefined;
+  }
+  return result;
 }
