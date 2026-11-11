@@ -1,6 +1,6 @@
 # S18: Flip through the sequence as stills
 
-Status: proposed (awaiting owner approval)
+Status: superseded by [S22 audiovisual player and timing](S22-player-timing-intercut.md)
 
 Epic: [E2 the workbench](E2-workbench.md). Source: [workbench UX plan](../plans/workbench-ux.md), section 10, 2026-11-07.
 

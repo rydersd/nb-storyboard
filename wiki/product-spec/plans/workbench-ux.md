@@ -64,7 +64,7 @@ Rendering: one transformed `<div>` world (CSS `transform: translate() scale()`) 
 - Picking an entry only *views* it (UI state, kept in the viewport cache): the cut path draws in `--cut` teal through nodes in clip order, beads appear, the story line drops to 25% opacity, shots not in the cut drop to 45%.
 - The last menu item, `Make "<name>" the active cut` (or `Play story order` to clear), sends `set_active_cut`. This is the only control that changes what plays.
 - A nested cut used as a clip draws as a 140 x 36 teal-outlined pill with the cut's name at its stored layout position (or after its preceding clip); double-click views that cut.
-- While a cut is viewed, dropping on the cut path does not edit clips (deferred, section 10); drags are Move only, and the hint says "Cut editing is not available yet".
+- While a cut is viewed, dragging a numbered clip bead onto another bead reorders that placement. Dragging the shot card itself only moves its graph position; dropping on the cut path does not edit clips.
 
 ### 2.5 Stickies on canvas
 - Free stickies (`pin: none`) are 200 px cards at their layout position: `--sticky` fill, 3 px top bar in the author colour, kind glyph (note, todo `[ ]`, question `?`), first 4 lines, author label (`You` or the agent name), reply count.

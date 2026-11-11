@@ -1,6 +1,6 @@
 # S10: Edit cuts in the graph
 
-Status: proposed (awaiting owner approval)
+Status: initial cut editor, physical list drag and graph bead drag verified in isolated Chrome; agent-authored cut rename appeared live in the path picker; focused bead drags measured 16.7 ms p95 at 18 shots and 16.9 ms p95 at 200 shots to the second animation frame, while the every-interaction latency claim remains open
 
 Epic: [E2 the workbench](E2-workbench.md). Source: [workbench UX plan](../plans/workbench-ux.md), section 10, 2026-11-07.
 

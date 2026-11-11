@@ -1,6 +1,6 @@
 # S14: See the change history
 
-Status: proposed (awaiting owner approval)
+Status: specced (owner approved 2026-11-10: "finish 10-20")
 
 Epic: [E2 the workbench](E2-workbench.md). Source: [workbench UX plan](../plans/workbench-ux.md), section 10, 2026-11-07.
 

@@ -1,6 +1,6 @@
 # S19: Arrange the workbench in panels
 
-Status: proposed (awaiting owner approval)
+Status: specced (owner approved 2026-11-10: "finish 10-20")
 
 Epic: [E2 the workbench](E2-workbench.md). Source: owner request "make this modular", 2026-11-08.
 
