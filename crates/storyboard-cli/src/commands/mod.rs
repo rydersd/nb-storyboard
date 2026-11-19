@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use storyboard_core::{ClipSource, CutSource, Op, ShotSource};
-use storyboard_store::{import_source, index, open_workspace, scan_sources};
+use storyboard_store::{import_source, index, open_workspace};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{

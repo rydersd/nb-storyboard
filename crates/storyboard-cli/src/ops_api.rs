@@ -730,7 +730,7 @@ pub(crate) fn show_loaded(loaded: &Loaded, cut: Option<&str>) -> Result<Value, A
         .map(|warning| json!({"field": warning.field, "message": warning.message}))
         .collect();
     warnings.extend(
-        check_refs(dir, &loaded.project)?
+        check_refs(&loaded.dir, &loaded.project)?
             .into_iter()
             .map(|missing| {
                 json!({

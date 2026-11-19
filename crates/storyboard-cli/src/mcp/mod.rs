@@ -22,7 +22,7 @@ use crate::{
 };
 
 const AGREEMENT: &str = "Read with show, notes, history, and schema before changing a project. Writes use the base_version returned by a read or write; send small edits and then read the result. Stickies are the shared note channel: use note, reply, and resolve; an agent can only create stickies under its own client identity.";
-const TOOLS: [(&str, &str); 43] = [
+const TOOLS: [(&str, &str); 45] = [
     ("new", "Create an empty storyboard project."),
     ("index", "List projects in this workspace."),
     ("add_scene", "Add a scene to a project."),
