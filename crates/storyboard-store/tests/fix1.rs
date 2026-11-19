@@ -773,7 +773,7 @@ fn commit_reports_landed_without_log_and_recovery_keeps_known_author() {
 }
 
 #[test]
-fn recovered_commit_without_authorship_is_not_attributed_to_a_human() {
+fn external_hand_edit_without_commit_metadata_is_attributed_to_human() {
     let directory = project();
     let initial = open(directory.path()).expect("open").version;
     let first = commit_one(directory.path(), &initial, add_scene("scene-1"));
@@ -795,8 +795,7 @@ fn recovered_commit_without_authorship_is_not_attributed_to_a_human() {
         .into_iter()
         .find(|record| record.version == orphaned_version)
         .expect("recovered record");
-    assert_ne!(recovered.author, Author::Human);
-    assert!(format!("{:?}", recovered.author).contains("recovered"));
+    assert_eq!(recovered.author, Author::Human);
     assert_eq!(recovered.parent, first.version);
 }
 

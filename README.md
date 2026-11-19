@@ -125,6 +125,8 @@ MP4 import offers **Suggest cuts** after upload. It scans for visual scene chang
 
 **Copy Claude brief** copies the selected shots (or all shots when none are selected), the absolute workspace, project and running CLI paths, original MP4, shot and placement audio ranges, panel image sources, directions and text overlays, revision notes and cut order. Paste it into a Claude Code session connected to that storyboard MCP workspace, or use the listed CLI path to inspect the project. Claude can revise project metadata and attach a generated clip through validated operations. **Run Claude** launches a storyboard edit session from the workbench; generating a new clip still requires a separate workflow.
 
+Use `move-shot-to-scene` to move a shot between scenes and `reorder-shot` to change its position within one scene. Cuts use the parallel `reorder-clip` verb. Run `storyboard <verb> --help` for the required ids and base version.
+
 ## Connect an agent over MCP
 
 The server uses standard input and output. It is not registered automatically; choose a workspace whose children are storyboard projects. Its `show` tool returns the cut sequence, cut placements with trims and placement VO ranges, and each take's panel IDs, times, titles, direction, image/text layers and stroke count, so an agent can inspect the boards before editing them.
@@ -143,7 +145,9 @@ command = "/absolute/path/to/storyboard-aarch64-apple-darwin/storyboard"
 args = ["mcp", "/absolute/path/to/storyboard-workspace"]
 ```
 
-Both clients can read with `show`, `notes`, `history`, and `schema`; writes use the `base_version` returned by the previous read or write. Stickies are the shared note channel. The walkthrough's MCP evidence exercises the server directly over stdio, but no real Claude Code or Codex registration has run.
+Both clients can read with `show`, `describe` (a panel's layers, text and timing), `notes`, `history`, and `schema`; writes use the `base_version` returned by the previous read or write. Stickies are the shared note channel. The walkthrough's MCP evidence exercises the server directly over stdio, but no real Claude Code or Codex registration has run.
+
+Law 7, Honest authorship, is enforced at the MCP boundary: an MCP client can create stickies only under its own client identity. The local CLI deliberately trusts the explicit `--author` value (or `NB_AUTHOR`), because the person invoking a local process controls that identity.
 
 ## License
 

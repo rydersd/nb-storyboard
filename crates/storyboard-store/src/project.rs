@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use storyboard_core::{
-    AgentAuthor, Author, Format, Layout, Op, OpError, Project, ValidationIssue, apply,
-    footprint::disjoint, validate,
+    Author, Format, Layout, Op, OpError, Project, ValidationIssue, apply, footprint::disjoint,
+    validate,
 };
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -36,6 +36,8 @@ pub enum StoreError {
     InvalidJson { path: PathBuf, message: String },
     #[error("invalid project: {0:?}")]
     Invalid(Vec<ValidationIssue>),
+    #[error("source destination already exists: {0}")]
+    SourceCollision(PathBuf),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -72,17 +74,6 @@ pub fn open(dir: &Path) -> Result<Loaded, StoreError> {
 }
 
 pub fn create(dir: &Path, title: &str, fps: u32, format: Format) -> Result<Loaded, StoreError> {
-    fs::create_dir_all(dir)?;
-    let _lock = ProjectLock::acquire(dir)?;
-    let path = project_path(dir);
-    if path.exists() {
-        return Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "project already exists",
-        )));
-    }
-    ensure_project_directories(dir)?;
-    write_gitignore(dir)?;
     let project = Project {
         schema: "nb-storyboard/v1".into(),
         title: title.into(),
@@ -102,13 +93,45 @@ pub fn create(dir: &Path, title: &str, fps: u32, format: Format) -> Result<Loade
     if !issues.is_empty() {
         return Err(StoreError::Invalid(issues));
     }
-    let bytes = serialize_project(&project)?;
-    write_atomic(dir, &bytes)?;
-    Ok(Loaded {
-        project,
-        version: version_of(&bytes),
-        dir: dir.to_path_buf(),
-    })
+    let dir_existed = dir.exists();
+    let tracked = ["sources", "history", ".cache", ".gitignore"]
+        .map(|name| (dir.join(name), dir.join(name).exists()));
+    let result = (|| {
+        fs::create_dir_all(dir)?;
+        let _lock = ProjectLock::acquire(dir)?;
+        let path = project_path(dir);
+        if path.exists() {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "project already exists",
+            )));
+        }
+        ensure_project_directories(dir)?;
+        write_gitignore(dir)?;
+        let bytes = serialize_project(&project)?;
+        write_atomic(dir, &bytes)?;
+        Ok(Loaded {
+            project,
+            version: version_of(&bytes),
+            dir: dir.to_path_buf(),
+        })
+    })();
+    if result.is_err() {
+        if !dir_existed {
+            let _ = fs::remove_dir_all(dir);
+        } else {
+            for (path, existed) in tracked.into_iter().rev() {
+                if !existed {
+                    let _ = if path.is_dir() {
+                        fs::remove_dir(&path)
+                    } else {
+                        fs::remove_file(&path)
+                    };
+                }
+            }
+        }
+    }
+    result
 }
 
 pub fn commit(
@@ -167,13 +190,31 @@ fn commit_locked(
     let records = synchronize_external_edit(dir, &project, &old_bytes, &current_version)
         .map_err(CommitError::Store)?;
 
+    let stale = base_version != current_version;
     // Applying before the rebase decision deliberately surfaces a real bad op before a stale-base conflict.
     let mut candidate = project.clone();
     let mut inverses = Vec::new();
     let mut ours = Vec::new();
     let mut created = Vec::new();
     for op in &ops {
-        let applied = apply(&mut candidate, op).map_err(CommitError::Op)?;
+        let applied = match apply(&mut candidate, op) {
+            Ok(applied) => applied,
+            Err(error) => {
+                if stale && ops_apply_to_version(dir, base_version, &ops) {
+                    let intervening = records_since_from(&records, base_version)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(CommitSummary::from)
+                        .collect();
+                    return Err(CommitError::Conflict {
+                        current_version,
+                        reason: "operation was valid at its base but cannot rebase onto the current project".into(),
+                        intervening,
+                    });
+                }
+                return Err(CommitError::Op(error));
+            }
+        };
         created.extend(applied.created_ids);
         inverses.splice(0..0, applied.inverse);
         ours.extend(applied.footprints);
@@ -184,7 +225,6 @@ fn commit_locked(
     let append_only_scenes = ops
         .iter()
         .all(|op| matches!(op, Op::AddScene { index: None, .. }));
-    let stale = base_version != current_version;
     let intervening = if stale {
         let Some(records) = records_since_from(&records, base_version) else {
             return Err(CommitError::Conflict {
@@ -259,7 +299,7 @@ fn commit_locked(
 
 pub fn undo(
     dir: &Path,
-    _base_version: &str,
+    base_version: &str,
     author: Author,
     steps: usize,
 ) -> Result<CommitRecord, CommitError> {
@@ -273,6 +313,18 @@ pub fn undo(
     let mut current_version = version_of(&project_bytes);
     let records = synchronize_external_edit(dir, &project, &project_bytes, &current_version)
         .map_err(CommitError::Store)?;
+    if base_version != current_version {
+        let intervening = records_since_from(&records, base_version)
+            .unwrap_or_default()
+            .iter()
+            .map(CommitSummary::from)
+            .collect();
+        return Err(CommitError::Conflict {
+            current_version,
+            reason: "undo base version is stale".into(),
+            intervening,
+        });
+    }
     let state = history_state(&records);
     let mut active: Vec<_> = state
         .active
@@ -566,7 +618,7 @@ fn synchronize_external_edit(
         version: current_version.into(),
         parent: last.version.clone(),
         at: now(),
-        author: recovered_author(),
+        author: Author::Human,
         ops: Vec::new(),
         inverses: Vec::new(),
         footprints,
@@ -848,15 +900,6 @@ fn now() -> String {
         .expect("UTC timestamps format as RFC 3339")
 }
 
-fn recovered_author() -> Author {
-    Author::Agent {
-        agent: AgentAuthor {
-            name: "recovered".into(),
-            extra: Map::new(),
-        },
-        extra: Map::new(),
-    }
-}
 fn summary_for(
     ops: &[Op],
     intervening: &[CommitRecord],
@@ -1196,6 +1239,14 @@ fn op_summary(op: &Op, before: &Project, after: &Project) -> String {
             target_name(before, after, target)
         ),
         Op::ResolveSticky { .. } => "resolved note".into(),
+        Op::ReplySticky { sticky, .. }
+            if before
+                .stickies
+                .iter()
+                .any(|note| note.id == *sticky && note.resolved) =>
+        {
+            "replied to resolved note; reopened thread".into()
+        }
         Op::ReplySticky { .. } => "replied to note".into(),
         Op::MoveNode { node, position } => match position {
             Some(_) => format!("moved {} in the graph", node_name(before, after, node)),
@@ -1203,6 +1254,17 @@ fn op_summary(op: &Op, before: &Project, after: &Project) -> String {
         },
         Op::RestoreChanges { .. } => "restored changes".into(),
     }
+}
+
+fn ops_apply_to_version(dir: &Path, version: &str, ops: &[Op]) -> bool {
+    let path = dir.join("history").join(format!("archive-{version}.json"));
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(mut project) = serde_json::from_slice::<Project>(&bytes) else {
+        return false;
+    };
+    ops.iter().all(|op| apply(&mut project, op).is_ok())
 }
 
 fn expected_after_last_record(dir: &Path, record: &CommitRecord) -> Option<Project> {
@@ -1377,4 +1439,41 @@ fn entity_order(value: Option<&Value>) -> Vec<&str> {
         .flatten()
         .filter_map(|item| item.get("id").and_then(Value::as_str))
         .collect()
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::op_summary;
+    use storyboard_core::{Author, Op};
+
+    #[test]
+    fn summaries_use_the_surface_names_and_do_not_claim_a_reopen() {
+        let reply = Op::ReplySticky {
+            sticky: "sticky-1".into(),
+            id: None,
+            text: "ok".into(),
+            kind: "comment".into(),
+            author: Author::Human,
+            created: "2026-11-07T00:00:00Z".into(),
+        };
+        assert_eq!(op_summary(&reply, &|_| false), "reply to sticky-1");
+        assert_eq!(
+            op_summary(&reply, &|sticky| sticky == "sticky-1"),
+            "reply to sticky-1; reopen thread"
+        );
+        let across = Op::MoveShotBetweenScenes {
+            shot: "shot-1".into(),
+            scene: "scene-2".into(),
+            index: 0,
+        };
+        assert_eq!(
+            op_summary(&across, &|_| false),
+            "move-shot-to-scene shot-1 to scene-2 at 0"
+        );
+        let within = Op::MoveShot {
+            shot: "shot-1".into(),
+            index: 2,
+        };
+        assert_eq!(op_summary(&within, &|_| false), "reorder-shot shot-1 to 2");
+    }
 }
