@@ -1444,10 +1444,42 @@ fn entity_order(value: Option<&Value>) -> Vec<&str> {
 #[cfg(test)]
 mod summary_tests {
     use super::op_summary;
-    use storyboard_core::{Author, Op};
+    use storyboard_core::{Author, Format, Layout, Op, Pin, Project, Sticky};
+
+    fn project_with_sticky(resolved: bool) -> Project {
+        Project {
+            schema: "nb-storyboard/v1".into(),
+            title: "Summary test".into(),
+            fps: 24,
+            format: Format {
+                width: 1,
+                height: 1,
+                extra: Default::default(),
+            },
+            scenes: Vec::new(),
+            cuts: Vec::new(),
+            active_cut: None,
+            stickies: vec![Sticky {
+                id: "sticky-1".into(),
+                text: "note".into(),
+                kind: "note".into(),
+                author: Author::Human,
+                pin: Pin::None,
+                reply_to: None,
+                resolved,
+                created: "2026-11-07T00:00:00Z".into(),
+                extra: Default::default(),
+            }],
+            layout: Layout {
+                positions: Default::default(),
+                extra: Default::default(),
+            },
+            extra: Default::default(),
+        }
+    }
 
     #[test]
-    fn summaries_use_the_surface_names_and_do_not_claim_a_reopen() {
+    fn summaries_use_the_surface_names_and_report_reopened_threads() {
         let reply = Op::ReplySticky {
             sticky: "sticky-1".into(),
             id: None,
@@ -1456,10 +1488,12 @@ mod summary_tests {
             author: Author::Human,
             created: "2026-11-07T00:00:00Z".into(),
         };
-        assert_eq!(op_summary(&reply, &|_| false), "reply to sticky-1");
+        let open = project_with_sticky(false);
+        let resolved = project_with_sticky(true);
+        assert_eq!(op_summary(&reply, &open, &open), "replied to note");
         assert_eq!(
-            op_summary(&reply, &|sticky| sticky == "sticky-1"),
-            "reply to sticky-1; reopen thread"
+            op_summary(&reply, &resolved, &resolved),
+            "replied to resolved note; reopened thread"
         );
         let across = Op::MoveShotBetweenScenes {
             shot: "shot-1".into(),
@@ -1467,13 +1501,16 @@ mod summary_tests {
             index: 0,
         };
         assert_eq!(
-            op_summary(&across, &|_| false),
-            "move-shot-to-scene shot-1 to scene-2 at 0"
+            op_summary(&across, &open, &open),
+            "moved \u{201c}shot-1\u{201d} to \u{201c}scene-2\u{201d}"
         );
         let within = Op::MoveShot {
             shot: "shot-1".into(),
             index: 2,
         };
-        assert_eq!(op_summary(&within, &|_| false), "reorder-shot shot-1 to 2");
+        assert_eq!(
+            op_summary(&within, &open, &open),
+            "reordered shot \u{201c}shot-1\u{201d}"
+        );
     }
 }
