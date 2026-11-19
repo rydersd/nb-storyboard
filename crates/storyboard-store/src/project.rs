@@ -1055,13 +1055,41 @@ fn cut_name(before: &Project, after: &Project, id: &str) -> String {
 
 fn target_name(before: &Project, after: &Project, target: &storyboard_core::RefTarget) -> String {
     match target {
-        storyboard_core::RefTarget::Shot { shot } => shot_name(before, after, shot),
-        storyboard_core::RefTarget::Take { shot, take } => {
-            format!(
-                "take {} of {}",
-                take_name(before, after, shot, take),
-                shot_name(before, after, shot)
-            )
+        storyboard_core::RefTarget::Shot { shot: shot_id } => {
+            match shot(before, shot_id).or_else(|| shot(after, shot_id)) {
+                Some(found) if found.title != found.id => {
+                    format!("shot {} ({})", found.id, quoted(&found.title))
+                }
+                _ => format!("shot {shot_id}"),
+            }
+        }
+        storyboard_core::RefTarget::Take {
+            shot: shot_id,
+            take: take_id,
+        } => {
+            let target = format!("take {shot_id}/{take_id}");
+            match (
+                shot(before, shot_id).or_else(|| shot(after, shot_id)),
+                shot(before, shot_id)
+                    .or_else(|| shot(after, shot_id))
+                    .and_then(|found| {
+                        found
+                            .takes
+                            .iter()
+                            .find(|candidate| candidate.id == *take_id)
+                    }),
+            ) {
+                (Some(found_shot), Some(found_take))
+                    if found_shot.title != found_shot.id || found_take.name != found_take.id =>
+                {
+                    format!(
+                        "{target} ({} / {})",
+                        quoted(&found_shot.title),
+                        quoted(&found_take.name)
+                    )
+                }
+                _ => target,
+            }
         }
     }
 }
